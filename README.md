@@ -145,3 +145,15 @@ Credenciais internas de produto usam `Authorization: Bearer zpk_test_...` ou `zp
 - O ID de entrega `whd_...` é a chave de deduplicação. Eventos repetidos recebem `200` sem duplicar a inbox.
 - Eventos válidos são persistidos em `zp_provider_events` antes de responder. O processamento contábil/financeiro dos eventos ainda será implementado; a inbox não deve ser confundida com conciliação concluída.
 - A URL base padrão de sandbox é `https://api.sandbox.z2pay.com/v1`. Produção deve usar a URL oficial fornecida para a conta.
+
+
+## Novos módulos operacionais
+
+- Estorno contábil: `POST /api/v1/admin/ledger/transactions/:id/reverse`. Cria uma transação compensatória e preserva os lançamentos originais.
+- Pagamentos normalizados: `POST /api/v1/payments` e `GET /api/v1/payments/:id`, autenticados por chave de produto com escopos `payments:write` e `payments:read`. A criação interna não envia cobrança ao provedor.
+- Consulta administrativa: `GET /api/v1/admin/payments`.
+- Conciliação manual e auditável de eventos recebidos: `POST /api/v1/admin/integrations/z2pay/events/:eventId/reconcile`. Os campos normalizados devem ser confirmados contra a documentação oficial antes de automatizar o mapeamento.
+- Central financeira: `/panel/finance`.
+- Simulador: `POST /api/v1/admin/simulator/payments` e `POST /api/v1/admin/simulator/payments/:id/transition`. Exige `ZAILOM_SIMULATOR_ENABLED=true`; por padrão permanece desativado. Registros simulados não chamam provedores nem criam lançamentos no ledger.
+
+As migrações `010_ledger_reversals` e `011_payment_lifecycle` são aplicadas automaticamente. A Z2PAY permanece desabilitada por padrão; não habilite movimentação real até concluir homologação, conciliação e validação contratual.

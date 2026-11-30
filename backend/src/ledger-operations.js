@@ -25,7 +25,7 @@ export async function registerLedgerOperationRoutes(app, pool) {
       await client.query("BEGIN");
       const original = await client.query(
         `select id,product_id,organization_id,event_type,status,description
-           from public.zp_ledger_transactions where id=$1 for share`,
+           from public.zp_ledger_transactions where id=$1 for update`,
         [originalId],
       );
       if (!original.rowCount) { await client.query("ROLLBACK"); return reply.code(404).send({ error: "Transação não encontrada." }); }
