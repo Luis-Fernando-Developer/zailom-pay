@@ -65,9 +65,9 @@ O arquivo .env.example documenta as variáveis. Em Portainer, cadastre os valore
 - [x] API inicial do ledger: contas contábeis, consulta de lançamentos e postagem balanceada.
 - [x] Idempotência de lançamentos e bloqueio de alteração/exclusão do histórico contabilizado.
 - [x] Plano de contas compartilhado inicial em BRL.
-- [x] API administrativa de empresas, participantes e vínculos de beneficiários por provedor.\n- [ ] Serviços de pagamentos, distribuição, recebíveis e saques.
-- [ ] Simulador de provedor e adaptador Z2PAY.
-- [ ] Integração com Booking.
+- [x] API administrativa de empresas, participantes e vínculos de beneficiários por provedor.\n- [x] Base do motor de distribuição versionado (rascunho, ativação, simulação e snapshot imutável por transação).\n- [ ] Serviços de pagamentos, recebíveis e saques reais.
+- [x] Transporte seguro Z2PAY com API key no backend e ambiente configurável (sem endpoints financeiros ativados até validar contratos).\n- [x] Gestão de credenciais máquina-a-máquina isoladas por produto (Booking, Flow e Orbit).\n- [ ] Operações reais do adaptador Z2PAY (recebedores, pagamentos, saques, antecipações e webhooks) após validar os contratos OpenAPI no sandbox.
+- [ ] Integração com Booking, Flow e Orbit usando chaves próprias por produto.
 
 O painel já consulta indicadores reais do banco. A API do ledger permite registrar lançamentos contábeis internos balanceados, com idempotência e histórico imutável. Isso não inicia pagamentos, não cria saldo sacável e não movimenta dinheiro. A integração com provedores, liquidação, distribuição e saques permanece desativada até que os fluxos contratuais e técnicos sejam definidos.
 
@@ -94,3 +94,32 @@ A API administrativa permite cadastrar empresas e participantes sem depender do 
 O vínculo com o provedor é separado do cadastro do participante. Cada participante pode ter um registro por provedor em `zp_provider_recipients`, com identificador externo, status de onboarding e status KYC. O endpoint apenas registra/sincroniza dados internos: não cria beneficiário no provedor nem inicia pagamentos.
 
 Todas as alterações administrativas são registradas em `zp_auth_audit`. Os endpoints de escrita exigem perfil `superadmin` ou `admin`. A interface visual de gestão dessas entidades será construída sobre essas rotas.
+
+
+## Integração Z2PAY e produtos
+
+A documentação pública da Z2PAY descreve recebedores, KYC hospedado, splits, carteiras, recebíveis, saques, antecipações e webhooks assinados. O Zailom Pay mantém a camada de domínio e usa a Z2PAY como infraestrutura de execução.
+
+Configuração no Portainer (segredos somente no ambiente do container):
+
+- `Z2PAY_ENABLED=false` — permanece desabilitado por padrão.
+- `Z2PAY_ENVIRONMENT=sandbox`.
+- `Z2PAY_API_BASE_URL` — URL base copiada da documentação/conta Z2PAY para o ambiente selecionado.
+- `Z2PAY_API_KEY` — API key da Z2PAY, nunca enviada ao frontend.
+- `Z2PAY_WEBHOOK_SECRET` — segredo de assinatura dos webhooks.
+
+O painel `/panel/integracoes` emite credenciais internas independentes para Booking, Flow e Orbit. Cada chave tem ambiente, permissões e revogação própria. O segredo completo é exibido somente uma vez.
+
+O painel `/panel/distribuicao` permite criar regras versionadas por produto/operação e, opcionalmente, por empresa; configurar quem absorve a taxa da plataforma e a responsabilidade de chargeback por participante; definir participante residual; simular a distribuição em centavos; e ativar somente quando todos os recebedores estiverem vinculados e aprovados no cadastro Z2PAY.
+
+Rotas administrativas:
+- `GET /api/v1/admin/integrations/status`
+- `GET /api/v1/admin/integrations/product-keys`
+- `POST /api/v1/admin/integrations/product-keys`
+- `DELETE /api/v1/admin/integrations/product-keys/:id`
+- `GET /api/v1/admin/allocation-rules`
+- `POST /api/v1/admin/allocation-rules`
+- `POST /api/v1/admin/allocation-rules/:ruleId/activate`
+- `POST /api/v1/admin/allocation-rules/:ruleId/simulate`
+
+Credenciais internas de produto usam `Authorization: Bearer zpk_test_...` ou `zpk_live_...`. A API retorna produto, ambiente e escopos em `GET /api/v1/integrations/me`. Somente o hash da chave é persistido.
