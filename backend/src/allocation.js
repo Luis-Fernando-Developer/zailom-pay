@@ -57,7 +57,7 @@ function calculateAllocation(rule,items,grossMinor){
   if(rule.residual_participant_id){
     if(items.some(item=>item.participant_id===rule.residual_participant_id))throw new Error("O participante residual não pode aparecer novamente nos itens da regra.");
     const chargebackLiable=rule.chargeback_liability_mode==="platform"?false:
-      rule.chargeback_liability_mode==="recipients"?true:false;
+      rule.chargeback_liability_mode==="recipients"?true:rule.residual_chargeback_liable===true;
     result.push({participantId:rule.residual_participant_id,allocationKind:"remainder",allocationValue:null,amountMinor:remainder.toString(),chargebackLiable});
     allocated+=remainder;
   }else if(remainder!==0n){
@@ -103,6 +103,7 @@ export async function registerAllocationRoutes(app,pool){
     const feeMode=body.feeAllocationMode??"platform";
     const chargebackMode=body.chargebackLiabilityMode??"split";
     const residualId=body.residualParticipantId??null;
+    const residualChargebackLiable=body.residualChargebackLiable===true;
     if(!products.has(productCode)||!eventPattern.test(eventType))return reply.code(400).send({error:"Produto ou operação inválidos."});
     if(organizationId!==null&&!UUID_RE.test(organizationId))return reply.code(400).send({error:"Empresa inválida."});
     if(residualId!==null&&!UUID_RE.test(residualId))return reply.code(400).send({error:"Participante residual inválido."});
@@ -125,9 +126,9 @@ export async function registerAllocationRoutes(app,pool){
       const versionResult=await client.query(`select coalesce(max(version),0)+1 as version from public.zp_allocation_rules where product_id=$1 and organization_id is not distinct from $2::uuid and event_type=$3`,[product.rows[0].id,organizationId,eventType]);
       const version=versionResult.rows[0].version;
       const created=await client.query(`insert into public.zp_allocation_rules
-        (product_id,organization_id,event_type,version,fee_allocation_mode,chargeback_liability_mode,residual_participant_id,created_by)
-        values($1,$2,$3,$4,$5,$6,$7,$8) returning id,version,status`,
-        [product.rows[0].id,organizationId,eventType,version,feeMode,chargebackMode,residualId,user.id]);
+        (product_id,organization_id,event_type,version,fee_allocation_mode,chargeback_liability_mode,residual_participant_id,residual_chargeback_liable,created_by)
+        values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id,version,status`,
+        [product.rows[0].id,organizationId,eventType,version,feeMode,chargebackMode,residualId,residualChargebackLiable,user.id]);
       for(const item of items){
         await client.query(`insert into public.zp_allocation_rule_items
           (rule_id,participant_id,allocation_kind,allocation_value,chargeback_liable,position)
