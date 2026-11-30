@@ -29,14 +29,15 @@ export async function registerPaymentRoutes(app,pool){
     if(organizationId!==null&&!uuid.test(organizationId))return reply.code(400).send({error:"organizationId inválido."});
     if(externalReference&&externalReference.length>160)return reply.code(400).send({error:"externalReference deve ter até 160 caracteres."});
     const requestHash=hash(JSON.stringify({product:product.code,amountMinor,currency,organizationId,externalReference,description}));
+    const scopedIdempotencyKey=product.code+":"+key;
     const result=await pool.query(`insert into public.zp_payments
       (product_id,organization_id,amount_minor,currency,idempotency_key,request_hash,external_reference,description,environment,metadata)
       values($1,$2,$3::bigint,$4,$5,$6,$7,$8,$9,$10::jsonb)
       on conflict(idempotency_key) do nothing
       returning id,status,amount_minor::text,currency,external_reference,created_at`,
-      [product.id,organizationId,amountMinor,currency,key,requestHash,externalReference,description,product.environment,JSON.stringify({createdByApiKeyId:product.apiKeyId})]);
+      [product.id,organizationId,amountMinor,currency,scopedIdempotencyKey,requestHash,externalReference,description,product.environment,JSON.stringify({createdByApiKeyId:product.apiKeyId})]);
     if(!result.rowCount){
-      const existing=await pool.query("select id,status,amount_minor::text,currency,external_reference,created_at,request_hash from public.zp_payments where idempotency_key=$1",[key]);
+      const existing=await pool.query("select id,status,amount_minor::text,currency,external_reference,created_at,request_hash from public.zp_payments where idempotency_key=$1",[scopedIdempotencyKey]);
       if(!existing.rowCount)return reply.code(409).send({error:"Não foi possível confirmar a idempotência da cobrança."});
       if(existing.rows[0].request_hash!==requestHash)return reply.code(409).send({error:"idempotencyKey já utilizada com dados diferentes."});
       delete existing.rows[0].request_hash;

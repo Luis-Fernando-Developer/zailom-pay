@@ -27,9 +27,18 @@ export async function registerWebhookProcessingRoutes(app,pool){
    const event=await client.query("select id,external_event_id,event_type,processed_at from public.zp_provider_events where id=$1 and provider_code='z2pay' for update",[eventId]);
    if(!event.rowCount){await client.query("rollback");return reply.code(404).send({error:"Evento Z2PAY não encontrado."})}
    if(event.rows[0].processed_at){await client.query("rollback");return reply.code(409).send({error:"Este evento já foi conciliado."})}
-   const payment=await client.query("select id,status,provider_code,external_payment_id from public.zp_payments where id=$1 for update",[body.paymentId]);
+   const payment=await client.query("select id,status,provider_code,external_payment_id,environment from public.zp_payments where id=$1 for update",[body.paymentId]);
    if(!payment.rowCount){await client.query("rollback");return reply.code(404).send({error:"Pagamento interno não encontrado."})}
    const current=payment.rows[0].status;
+   if(payment.rows[0].environment==="simulation"||payment.rows[0].provider_code==="simulator"){
+    await client.query("rollback");return reply.code(409).send({error:"Eventos reais da Z2PAY não podem alterar pagamentos simulados."});
+   }
+   if(payment.rows[0].provider_code&&payment.rows[0].provider_code!=="z2pay"){
+    await client.query("rollback");return reply.code(409).send({error:"O pagamento está vinculado a outro provedor."});
+   }
+   if(body.externalPaymentId&&payment.rows[0].external_payment_id&&body.externalPaymentId!==payment.rows[0].external_payment_id){
+    await client.query("rollback");return reply.code(409).send({error:"O pagamento já possui outro identificador externo vinculado."});
+   }
    if(current!==body.status&&!transitions[current]?.includes(body.status)){
     await client.query("rollback");return reply.code(409).send({error:"Transição financeira não permitida: "+current+" → "+body.status+"."});
    }
