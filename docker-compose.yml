@@ -21,6 +21,11 @@ services:
       PGUSER: ${POSTGRES_USER:-zailom_pay}
       PGPASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD}
       PGDATABASE: ${POSTGRES_DB:-zailom_pay}
+      Z2PAY_ENABLED: ${Z2PAY_ENABLED:-false}
+      Z2PAY_ENVIRONMENT: ${Z2PAY_ENVIRONMENT:-sandbox}
+      Z2PAY_API_BASE_URL: ${Z2PAY_API_BASE_URL:-}
+      Z2PAY_API_KEY: ${Z2PAY_API_KEY:-}
+      Z2PAY_WEBHOOK_SECRET: ${Z2PAY_WEBHOOK_SECRET:-}
     networks:
       - zailom_pay_net
       - pay_data_net
