@@ -65,8 +65,12 @@ O arquivo .env.example documenta as variáveis. Em Portainer, cadastre os valore
 - [x] API inicial do ledger: contas contábeis, consulta de lançamentos e postagem balanceada.
 - [x] Idempotência de lançamentos e bloqueio de alteração/exclusão do histórico contabilizado.
 - [x] Plano de contas compartilhado inicial em BRL.
-- [x] API administrativa de empresas, participantes e vínculos de beneficiários por provedor.\n- [x] Base do motor de distribuição versionado (rascunho, ativação, simulação e snapshot imutável por transação).\n- [ ] Serviços de pagamentos, recebíveis e saques reais.
-- [x] Transporte seguro Z2PAY com API key no backend e ambiente configurável (sem endpoints financeiros ativados até validar contratos).\n- [x] Gestão de credenciais máquina-a-máquina isoladas por produto (Booking, Flow e Orbit).\n- [ ] Operações reais do adaptador Z2PAY (recebedores, pagamentos, saques, antecipações e webhooks) após validar os contratos OpenAPI no sandbox.
+- [x] API administrativa de empresas, participantes e vínculos de beneficiários por provedor.
+- [x] Base do motor de distribuição versionado (rascunho, ativação e simulação; schema de snapshot preparado).
+- [ ] Serviços de pagamentos, recebíveis e saques reais.
+- [x] Transporte seguro Z2PAY com API key no backend e ambiente configurável (sem endpoints financeiros ativados até validar contratos).
+- [x] Gestão de credenciais máquina-a-máquina isoladas por produto (Booking, Flow e Orbit).
+- [ ] Operações reais do adaptador Z2PAY (recebedores, pagamentos, saques, antecipações e webhooks) após validar os contratos OpenAPI no sandbox.
 - [ ] Integração com Booking, Flow e Orbit usando chaves próprias por produto.
 
 O painel já consulta indicadores reais do banco. A API do ledger permite registrar lançamentos contábeis internos balanceados, com idempotência e histórico imutável. Isso não inicia pagamentos, não cria saldo sacável e não movimenta dinheiro. A integração com provedores, liquidação, distribuição e saques permanece desativada até que os fluxos contratuais e técnicos sejam definidos.
@@ -79,7 +83,15 @@ Todas as rotas abaixo exigem sessão autenticada. Escritas no ledger exigem perf
 - `GET /api/v1/admin/overview` — indicadores operacionais.
 - `GET /api/v1/admin/ledger/accounts` — plano de contas.
 - `POST /api/v1/admin/ledger/accounts` — cria conta contábil.
-- `GET /api/v1/admin/organizations` — lista empresas; aceita filtros `q` e `status`.\n- `POST /api/v1/admin/organizations` — cadastra empresa.\n- `PATCH /api/v1/admin/organizations/:id` — atualiza dados e status da empresa.\n- `GET /api/v1/admin/participants` — lista participantes; aceita `q`, `organizationId`, `status` e `kycStatus`.\n- `POST /api/v1/admin/participants` — cadastra participante vinculado opcionalmente a uma empresa.\n- `PATCH /api/v1/admin/participants/:id` — atualiza dados, status e etapa de KYC.\n- `GET /api/v1/admin/provider-recipients` — lista vínculos de beneficiários nos provedores.\n- `PUT /api/v1/admin/participants/:id/provider-recipient` — registra ou atualiza o identificador externo e os estados de onboarding/KYC do participante no provedor.\n- `GET /api/v1/admin/ledger/transactions` — consulta lançamentos contabilizados.
+- `GET /api/v1/admin/organizations` — lista empresas; aceita filtros `q` e `status`.
+- `POST /api/v1/admin/organizations` — cadastra empresa.
+- `PATCH /api/v1/admin/organizations/:id` — atualiza dados e status da empresa.
+- `GET /api/v1/admin/participants` — lista participantes; aceita `q`, `organizationId`, `status` e `kycStatus`.
+- `POST /api/v1/admin/participants` — cadastra participante vinculado opcionalmente a uma empresa.
+- `PATCH /api/v1/admin/participants/:id` — atualiza dados, status e etapa de KYC.
+- `GET /api/v1/admin/provider-recipients` — lista vínculos de beneficiários nos provedores.
+- `PUT /api/v1/admin/participants/:id/provider-recipient` — registra ou atualiza o identificador externo e os estados de onboarding/KYC do participante no provedor.
+- `GET /api/v1/admin/ledger/transactions` — consulta lançamentos contabilizados.
 - `POST /api/v1/admin/ledger/transactions` — registra uma transação contábil balanceada.
 
 O endpoint de transações exige `productCode`, `eventType`, `idempotencyKey` e pelo menos dois lançamentos. Cada lançamento informa `accountId`, `direction` (`debit` ou `credit`), `amountMinor` (centavos inteiros) e `currency`. Débitos e créditos devem fechar por moeda. Reutilizar uma chave de idempotência com conteúdo diferente retorna conflito HTTP 409.
