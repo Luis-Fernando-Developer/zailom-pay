@@ -94,3 +94,21 @@ O ledger do Zailom é registro contábil e operacional. A guarda, liquidação e
 - Modelo de taxas Zailom permitido contratualmente.
 - Responsabilidades por saldo negativo, reservas e disputas.
 - Estratégia de conciliação e fechamento financeiro.
+
+
+## Decisões após alinhamento com a Z2PAY
+
+- Uma única conta/integração Z2PAY poderá atender os produtos Zailom sob o mesmo CNPJ; a separação por Booking, Flow, Orbit, empresa e participante permanece no Zailom Pay.
+- O cadastro de recebedor e o KYC podem ser incorporados à experiência dos produtos. O recebedor não precisa operar o painel da Z2PAY; o provedor executa a esteira de verificação e devolve estados/link de onboarding.
+- Contas bancárias tradicionais podem ser destino de saque quando cadastradas em nome do mesmo titular do recebedor, conforme confirmação do suporte. Os dados bancários completos não devem ser persistidos no Zailom Pay sem necessidade; guardar IDs externos, estado de titularidade e dados mascarados.
+- Taxas próprias de saque e antecipação são configuráveis pelo Zailom Pay, separadas das tarifas cobradas pela Z2PAY.
+- A responsabilidade por chargeback pode ser definida por participante no split, inclusive com responsabilidade da plataforma ou distribuída. O motor de split armazena essa decisão por regra e por venda.
+- Ledger interno continua sendo fonte contábil do Zailom Pay; saldos sacáveis e liquidação devem ser reconciliados com as carteiras e eventos do provedor.
+
+## Controle de ativação e segurança
+
+- Z2PAY permanece desabilitada por padrão (`Z2PAY_ENABLED=false`).
+- O transporte do provedor usa `x-api-key` no backend e URL base configurada por ambiente.
+- Nenhuma chamada de pagamento, saque ou antecipação é executada apenas por salvar uma regra interna.
+- Comandos financeiros devem ser gravados em outbox com chave idempotente; timeout/resultado desconhecido exige reconciliação antes de qualquer reenvio.
+- Credenciais de Booking, Flow e Orbit são chaves máquina-a-máquina separadas, com escopos e revogação individual.
