@@ -10,6 +10,7 @@ import { registerLedgerRoutes } from "./ledger.js";
 import { registerLedgerOperationRoutes } from "./ledger-operations.js";
 import { registerPaymentRoutes } from "./payments.js";
 import { registerWebhookProcessingRoutes } from "./webhook-processing.js";
+import { registerFinancePanel } from "./finance-panel.js";
 import { registerEntityRoutes } from "./entities.js";
 import { registerWalletRoutes } from "./wallet.js";
 import { registerFeeRoutes } from "./fees.js";
@@ -306,6 +307,7 @@ try {
   await registerLedgerOperationRoutes(app, pool);
   await registerPaymentRoutes(app, pool);
   await registerWebhookProcessingRoutes(app, pool);
+  await registerFinancePanel(app);
   await registerEntityRoutes(app, pool);
   await registerWalletRoutes(app, pool);
   await registerFeeRoutes(app, pool);
