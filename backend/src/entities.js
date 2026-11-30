@@ -293,13 +293,13 @@ export async function registerEntityRoutes(app, pool) {
                kyc_status = excluded.kyc_status,
                kyc_url = case when $9::boolean then excluded.kyc_url else zp_provider_recipients.kyc_url end,
                kyc_url_expires_at = case when $10::boolean then excluded.kyc_url_expires_at else zp_provider_recipients.kyc_url_expires_at end,
-               holder_verification_status = excluded.holder_verification_status,
+               holder_verification_status = case when $11::boolean then excluded.holder_verification_status else zp_provider_recipients.holder_verification_status end,
                last_synced_at = excluded.last_synced_at,
                updated_at = now()
          returning id, participant_id, provider_code, external_recipient_id, onboarding_status, kyc_status,
            kyc_url, kyc_url_expires_at, holder_verification_status, last_synced_at, updated_at`,
         [id, providerCode, externalRecipientId, onboardingStatus, kycStatus, kycUrl, kycUrlExpiresAt,
-          holderVerificationStatus, body.kycUrl !== undefined, body.kycUrlExpiresAt !== undefined],
+          holderVerificationStatus, body.kycUrl !== undefined, body.kycUrlExpiresAt !== undefined, body.holderVerificationStatus !== undefined],
       );
       await audit(client, user.id, "provider_recipient_updated", { participantId: id, providerCode, recipientRecordId: result.rows[0].id });
       await client.query("COMMIT");
