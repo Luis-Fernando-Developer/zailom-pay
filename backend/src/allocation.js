@@ -206,7 +206,7 @@ export async function registerAllocationRoutes(app,pool){
     if(!UUID_RE.test(ruleId)||!/^\d{1,18}$/.test(gross)||BigInt(gross)<=0n)return reply.code(400).send({error:"Regra ou valor bruto inválido."});
     const ruleResult=await pool.query("select * from public.zp_allocation_rules where id=$1",[ruleId]);
     if(!ruleResult.rowCount)return reply.code(404).send({error:"Regra não encontrada."});
-    const itemResult=await pool.query("select participant_id,allocation_kind,allocation_value::text,chargeback_liable from public.zp_allocation_rule_items where rule_id=$1 order by position",[ruleId]);
+    const itemResult=await pool.query("select participant_id,allocation_kind,allocation_value::text,chargeback_liable,position from public.zp_allocation_rule_items where rule_id=$1 order by position",[ruleId]);
     try{
       const allocations=calculateAllocation(ruleResult.rows[0],itemResult.rows,gross);
       return {ruleId,version:ruleResult.rows[0].version,grossMinor:gross,currency:ruleResult.rows[0].currency,
