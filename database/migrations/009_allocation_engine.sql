@@ -9,7 +9,7 @@ create table if not exists public.zp_allocation_rules (
   version integer not null check (version > 0),
   status text not null default 'draft' check (status in ('draft','active','archived')),
   fee_allocation_mode text not null default 'platform'
-    check (fee_allocation_mode in ('platform','recipients','proportional')),
+    check (fee_allocation_mode in ('platform','proportional')),
   chargeback_liability_mode text not null default 'split'
     check (chargeback_liability_mode in ('platform','recipients','split')),
   residual_participant_id uuid references public.zp_participants(id) on delete restrict,
