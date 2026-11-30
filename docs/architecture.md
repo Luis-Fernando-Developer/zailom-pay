@@ -112,3 +112,8 @@ O ledger do Zailom é registro contábil e operacional. A guarda, liquidação e
 - Nenhuma chamada de pagamento, saque ou antecipação é executada apenas por salvar uma regra interna.
 - Comandos financeiros devem ser gravados em outbox com chave idempotente; timeout/resultado desconhecido exige reconciliação antes de qualquer reenvio.
 - Credenciais de Booking, Flow e Orbit são chaves máquina-a-máquina separadas, com escopos e revogação individual.
+
+
+## Webhooks Z2PAY
+
+O endpoint `POST /api/v1/webhooks/z2pay` captura o raw body antes do parser JSON, valida `X-Webhook-Signature` com HMAC-SHA256 e `timingSafeEqual`, e persiste o envelope em `zp_provider_events` usando o ID estável de entrega `whd_...` como chave idempotente. A resposta 2xx é enviada após persistência. O worker que transforma eventos em lançamentos contábeis e reconcilia estados ainda é uma etapa separada.
