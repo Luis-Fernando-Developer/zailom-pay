@@ -13,6 +13,7 @@ create table if not exists public.zp_allocation_rules (
   chargeback_liability_mode text not null default 'split'
     check (chargeback_liability_mode in ('platform','recipients','split')),
   residual_participant_id uuid references public.zp_participants(id) on delete restrict,
+  residual_chargeback_liable boolean not null default false,
   currency char(3) not null default 'BRL',
   valid_from timestamptz,
   valid_until timestamptz,
