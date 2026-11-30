@@ -135,3 +135,13 @@ Rotas administrativas:
 - `POST /api/v1/admin/allocation-rules/:ruleId/simulate`
 
 Credenciais internas de produto usam `Authorization: Bearer zpk_test_...` ou `zpk_live_...`. A API retorna produto, ambiente e escopos em `GET /api/v1/integrations/me`. Somente o hash da chave é persistido.
+
+
+### Webhook Z2PAY
+
+- Endpoint público: `POST https://api-pay.zailom.com/api/v1/webhooks/z2pay`.
+- Cadastre o webhook na Z2PAY com o mesmo segredo configurado em `Z2PAY_WEBHOOK_SECRET`.
+- A assinatura `X-Webhook-Signature` é validada por HMAC-SHA256 sobre o corpo bruto, usando comparação em tempo constante.
+- O ID de entrega `whd_...` é a chave de deduplicação. Eventos repetidos recebem `200` sem duplicar a inbox.
+- Eventos válidos são persistidos em `zp_provider_events` antes de responder. O processamento contábil/financeiro dos eventos ainda será implementado; a inbox não deve ser confundida com conciliação concluída.
+- A URL base padrão de sandbox é `https://api.sandbox.z2pay.com/v1`. Produção deve usar a URL oficial fornecida para a conta.
