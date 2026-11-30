@@ -3,7 +3,7 @@ import { getCurrentUser } from "./auth.js";
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const products=new Set(["booking","flow","orbit","other"]);
 const eventPattern=/^[a-zA-Z0-9_.:-]{2,80}$/;
-const feeModes=new Set(["platform","recipients","proportional"]);
+const feeModes=new Set(["platform","proportional"]);
 const chargebackModes=new Set(["platform","recipients","split"]);
 
 async function requireAdmin(pool,request,reply){
@@ -209,9 +209,35 @@ export async function registerAllocationRoutes(app,pool){
     const itemResult=await pool.query("select participant_id,allocation_kind,allocation_value::text,chargeback_liable,position from public.zp_allocation_rule_items where rule_id=$1 order by position",[ruleId]);
     try{
       const allocations=calculateAllocation(ruleResult.rows[0],itemResult.rows,gross);
+      const feeMinor=String(request.body?.platformFeeMinor??"0");
+      if(!/^\\d{1,18}$/.test(feeMinor)||BigInt(feeMinor)>BigInt(gross))return reply.code(400).send({error:"Taxa da plataforma inválida ou maior que o valor bruto."});
+      const fee=BigInt(feeMinor);
+      const feeShares=new Map();
+      if(ruleResult.rows[0].fee_allocation_mode==="proportional"&&fee>0n){
+        let assigned=0n;
+        const fractions=allocations.map((item,index)=>{
+          const numerator=fee*BigInt(item.amountMinor);
+          const base=numerator/BigInt(gross);
+          const remainder=numerator%BigInt(gross);
+          feeShares.set(item.participantId,base);assigned+=base;
+          return {participantId:item.participantId,remainder,index};
+        });
+        fractions.sort((x,y)=>x.remainder===y.remainder?x.index-y.index:(x.remainder>y.remainder?-1:1));
+        for(let i=0;assigned<fee&&i<fractions.length;i++,assigned++)
+          feeShares.set(fractions[i].participantId,(feeShares.get(fractions[i].participantId)??0n)+1n);
+      }else{
+        for(const item of allocations)feeShares.set(item.participantId,0n);
+      }
+      const finalAllocations=allocations.map(item=>{
+        const grossShare=BigInt(item.amountMinor),feeShare=feeShares.get(item.participantId)??0n;
+        return {...item,grossAmountMinor:grossShare.toString(),feeShareMinor:feeShare.toString(),amountMinor:(grossShare-feeShare).toString()};
+      });
+      const netTotal=finalAllocations.reduce((sum,item)=>sum+BigInt(item.amountMinor),0n);
       return {ruleId,version:ruleResult.rows[0].version,grossMinor:gross,currency:ruleResult.rows[0].currency,
-        feeAllocationMode:ruleResult.rows[0].fee_allocation_mode,chargebackLiabilityMode:ruleResult.rows[0].chargeback_liability_mode,
-        allocations,balanced:allocations.reduce((sum,item)=>sum+BigInt(item.amountMinor),0n).toString()===gross};
+        platformFeeMinor:fee.toString(),feeAllocationMode:ruleResult.rows[0].fee_allocation_mode,
+        feeChargedTo:ruleResult.rows[0].fee_allocation_mode==="platform"?"zailom":"recipients",
+        netMinor:netTotal.toString(),chargebackLiabilityMode:ruleResult.rows[0].chargeback_liability_mode,
+        allocations:finalAllocations,balanced:(netTotal+(ruleResult.rows[0].fee_allocation_mode==="platform"?fee:0n)).toString()===(ruleResult.rows[0].fee_allocation_mode==="platform"?gross: (BigInt(gross)-fee).toString())};
     }catch(e){return reply.code(422).send({error:e.message})}
   });
 }
