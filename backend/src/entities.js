@@ -266,7 +266,14 @@ export async function registerEntityRoutes(app, pool) {
     const kycUrl = body.kycUrl === undefined || body.kycUrl === "" ? null : cleanText(body.kycUrl, 2000);
     const kycUrlExpiresAt = body.kycUrlExpiresAt === undefined || body.kycUrlExpiresAt === "" ? null : body.kycUrlExpiresAt;
     const holderVerificationStatus = body.holderVerificationStatus ?? "unknown";
-    if (body.kycUrl !== undefined && body.kycUrl !== "" && (!kycUrl || !/^https:\/\//i.test(kycUrl))) return reply.code(400).send({ error: "O link de KYC deve ser uma URL HTTPS válida." });
+    if (body.kycUrl !== undefined && body.kycUrl !== "") {
+      try {
+        const parsedKycUrl = new URL(kycUrl);
+        if (parsedKycUrl.protocol !== "https:" || !parsedKycUrl.hostname) throw new Error("invalid");
+      } catch {
+        return reply.code(400).send({ error: "O link de KYC deve ser uma URL HTTPS válida." });
+      }
+    }
     if (kycUrlExpiresAt !== null && (typeof kycUrlExpiresAt !== "string" || Number.isNaN(Date.parse(kycUrlExpiresAt)))) return reply.code(400).send({ error: "Validade do link KYC inválida." });
     if (!["unknown","pending","verified","rejected"].includes(holderVerificationStatus)) return reply.code(400).send({ error: "Status de titularidade inválido." });
     if (!UUID_RE.test(id)) return reply.code(400).send({ error: "ID do participante inválido." });
