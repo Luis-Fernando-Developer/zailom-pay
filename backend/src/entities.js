@@ -150,7 +150,7 @@ export async function registerEntityRoutes(app, pool) {
          left join public.zp_organizations o on o.id = p.organization_id
         where ($1::uuid is null or p.organization_id = $1)
           and ($2::text is null or p.status = $2)
-          and ($3::text is null or p.kyc_status = $3)
+          and ($3::text is null or p.kyc_status::text = $3)
           and ($4::text is null or p.display_name ilike '%' || $4 || '%' or p.email ilike '%' || $4 || '%')
         order by p.created_at desc
         limit 250`,
