@@ -23,7 +23,7 @@ services:
       PGDATABASE: ${POSTGRES_DB:-zailom_pay}
       Z2PAY_ENABLED: ${Z2PAY_ENABLED:-false}
       Z2PAY_ENVIRONMENT: ${Z2PAY_ENVIRONMENT:-sandbox}
-      Z2PAY_API_BASE_URL: ${Z2PAY_API_BASE_URL:-}
+      Z2PAY_API_BASE_URL: ${Z2PAY_API_BASE_URL:-https://api.sandbox.z2pay.com/v1}
       Z2PAY_API_KEY: ${Z2PAY_API_KEY:-}
       Z2PAY_WEBHOOK_SECRET: ${Z2PAY_WEBHOOK_SECRET:-}
     networks:
