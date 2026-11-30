@@ -85,6 +85,18 @@ export async function registerIntegrationRoutes(app, pool) {
     };
   });
 
+  app.get("/api/v1/admin/integrations/z2pay/events", async (request, reply) => {
+    if (!await requireAdmin(pool, request, reply)) return;
+    const result = await pool.query(`
+      select id,external_event_id,event_type,received_at,processed_at,processing_error
+        from public.zp_provider_events
+       where provider_code='z2pay'
+       order by received_at desc
+       limit 100
+    `);
+    return {events:result.rows};
+  });
+
   app.get("/api/v1/admin/integrations/product-keys", async (request, reply) => {
     if (!await requireAdmin(pool, request, reply)) return;
     const result = await pool.query(`
