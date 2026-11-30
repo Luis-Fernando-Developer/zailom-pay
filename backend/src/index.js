@@ -14,6 +14,7 @@ import { registerFeeManagementRoutes } from "./fee-management.js";
 import { registerIntegrationRoutes } from "./integrations.js";
 import { registerAllocationRoutes } from "./allocation.js";
 import { registerZ2PayWebhookRoutes } from "./z2pay-webhooks.js";
+import { registerZ2PayRecipientRoutes } from "./z2pay-recipients.js";
 
 const { Pool } = pg;
 const app = Fastify({
@@ -306,6 +307,7 @@ try {
   await registerIntegrationRoutes(app, pool);
   await registerAllocationRoutes(app, pool);
   await registerZ2PayWebhookRoutes(app, pool);
+  await registerZ2PayRecipientRoutes(app, pool);
 
   await app.listen({ port, host });
 } catch (error) {
