@@ -20,11 +20,11 @@ export async function z2payRequest({method="GET",path,body,idempotencyKey,timeou
   if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//") || path.includes("..")) {
     throw new TypeError("Caminho relativo inválido para a API Z2PAY.");
   }
-  const base = new URL(baseUrl);
+  const base = new URL(baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
   if (base.protocol !== "https:" && process.env.NODE_ENV === "production") {
     throw new Error("A URL da API Z2PAY deve usar HTTPS em produção.");
   }
-  const url = new URL(path, base);
+  const url = new URL(path.slice(1), base);
   if (url.origin !== base.origin) throw new Error("Destino externo inválido.");
 
   const headers = {accept:"application/json","x-api-key":apiKey};
