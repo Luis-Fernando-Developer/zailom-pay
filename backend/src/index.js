@@ -12,6 +12,7 @@ import { registerWalletRoutes } from "./wallet.js";
 import { registerFeeRoutes } from "./fees.js";
 import { registerFeeManagementRoutes } from "./fee-management.js";
 import { registerIntegrationRoutes } from "./integrations.js";
+import { registerAllocationRoutes } from "./allocation.js";
 
 const { Pool } = pg;
 const app = Fastify({
@@ -37,7 +38,7 @@ const pool = new Pool({
 
 async function runMigrations() {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane"];
+  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane", "009_allocation_engine"];
   const client = await pool.connect();
 
   try {
@@ -89,7 +90,6 @@ await app.register(cors, {
   credentials: true,
 });
 
-await registerIntegrationRoutes(app, pool);
 
 app.get("/", async (_request, reply) => {
   return reply.type("text/html; charset=utf-8").send(`<!doctype html>
@@ -295,6 +295,8 @@ try {
   await registerWalletRoutes(app, pool);
   await registerFeeRoutes(app, pool);
   await registerFeeManagementRoutes(app, pool);
+  await registerIntegrationRoutes(app, pool);
+  await registerAllocationRoutes(app, pool);
 
   await app.listen({ port, host });
 } catch (error) {
