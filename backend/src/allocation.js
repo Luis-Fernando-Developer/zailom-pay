@@ -37,21 +37,41 @@ function normalizeItems(items){
 
 function calculateAllocation(rule,items,grossMinor){
   const gross=BigInt(grossMinor);
+  const percentItems=items.filter(item=>item.allocation_kind==="percentage");
+  const totalBps=percentItems.reduce((sum,item)=>sum+BigInt(item.allocation_value),0n);
+  const percentTarget=(gross*totalBps+5000n)/10000n;
+  const floors=new Map();
+  let floorTotal=0n;
+  const fractions=percentItems.map((item,index)=>{
+    const numerator=gross*BigInt(item.allocation_value);
+    const floor=numerator/10000n;
+    const remainder=numerator%10000n;
+    floors.set(item.participant_id,floor);
+    floorTotal+=floor;
+    return {participantId:item.participant_id,remainder,index:item.position??index};
+  });
+  let centsToDistribute=percentTarget-floorTotal;
+  fractions.sort((a,b)=>a.remainder===b.remainder?a.index-b.index:(a.remainder>b.remainder?-1:1));
+  for(let i=0;centsToDistribute>0n&&i<fractions.length;i++,centsToDistribute--){
+    const id=fractions[i].participantId;
+    floors.set(id,(floors.get(id)??0n)+1n);
+  }
+  const result=[];
   let allocated=0n;
-  const result=items.map(item=>{
+  for(const item of items){
     const value=BigInt(item.allocation_value);
-    const amount=item.allocation_kind==="fixed"?value:(gross*value+5000n)/10000n;
+    const amount=item.allocation_kind==="fixed"?value:(floors.get(item.participant_id)??0n);
     allocated+=amount;
     const chargebackLiable=rule.chargeback_liability_mode==="platform"?false:
       rule.chargeback_liability_mode==="recipients"?true:item.chargeback_liable;
-    return {
+    result.push({
       participantId:item.participant_id,
       allocationKind:item.allocation_kind,
       allocationValue:value.toString(),
       amountMinor:amount.toString(),
       chargebackLiable
-    };
-  });
+    });
+  }
   if(allocated>gross)throw new Error("A distribuição ultrapassa o valor bruto da venda.");
   const remainder=gross-allocated;
   if(rule.residual_participant_id){
