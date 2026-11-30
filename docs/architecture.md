@@ -87,13 +87,13 @@ O motor calcula a distribuição; o adaptador do provedor executa a operação c
 
 O ledger do Zailom é registro contábil e operacional. A guarda, liquidação e movimentação efetiva dos recursos dependem da instituição/provedor contratado e do modelo aprovado. A arquitetura não deve pressupor que a Zailom pode custodiar recursos de terceiros em conta própria.
 
-## Decisões ainda abertas
+## Decisões técnicas e validações pendentes
 
-- Estratégia de autenticação e identidade compartilhada entre produtos.
-- Contrato real da API Z2PAY: onboarding, recebedores, split, saldo, saque, antecipação, estornos e chargebacks.
-- Modelo de taxas Zailom permitido contratualmente.
-- Responsabilidades por saldo negativo, reservas e disputas.
-- Estratégia de conciliação e fechamento financeiro.
+- As chaves máquina-a-máquina por produto já estão implementadas; falta integrar o ciclo de identidade/autorização do Booking, Flow e Orbit aos endpoints de domínio.
+- A documentação pública da Z2PAY já foi localizada. Faltam configurar credenciais e URL oficiais de sandbox, executar o roteiro ponta a ponta e validar os contratos de cada endpoint/webhook com respostas reais.
+- O suporte confirmou que a Zailom pode definir taxas próprias de saque e antecipação; falta confirmar no contrato operacional a forma de cobrança, divulgação e eventuais limites.
+- O suporte confirmou que a responsabilidade por chargeback pode ficar na plataforma ou nos recebedores. A política por participante já existe no motor de split; falta fechar o fluxo operacional de recuperação de saldo negativo, reservas e contestação.
+- A conciliação de pagamentos, carteiras, saques, antecipações, reembolsos e chargebacks ainda precisa ser implementada e validada com eventos reais.
 
 
 ## Decisões após alinhamento com a Z2PAY
