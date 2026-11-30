@@ -93,21 +93,25 @@ export async function registerAllocationRoutes(app,pool){
     const productCode=request.query?.productCode;
     if(productCode&&!products.has(productCode))return reply.code(400).send({error:"Produto inválido."});
     const result=await pool.query(`
-      select r.id,p.code as product_code,r.organization_id,o.trade_name,o.legal_name,
+      select r.id,p.code as product_code,r.organization_id,
+             o.trade_name,o.legal_name,
              r.event_type,r.version,r.status,r.fee_allocation_mode,r.chargeback_liability_mode,
              r.residual_participant_id,r.currency,r.valid_from,r.valid_until,r.created_at,r.updated_at,
-             coalesce(jsonb_agg(jsonb_build_object(
-               'participantId',i.participant_id,'participantName',part.display_name,
-               'allocationKind',i.allocation_kind,'allocationValue',i.allocation_value::text,
-               'chargebackLiable',i.chargeback_liable,'position',i.position
-             ) order by i.position) filter(where i.id is not null),'[]'::jsonb) as items
+             coalesce(rule_items.items,'[]'::jsonb) as items
         from public.zp_allocation_rules r
         join public.zp_products p on p.id=r.product_id
         left join public.zp_organizations o on o.id=r.organization_id
-        left join public.zp_allocation_rule_items i on i.rule_id=r.id
-        left join public.zp_participants part on part.id=i.participant_id
+        left join lateral (
+          select jsonb_agg(jsonb_build_object(
+            'participantId',i.participant_id,'participantName',part.display_name,
+            'allocationKind',i.allocation_kind,'allocationValue',i.allocation_value::text,
+            'chargebackLiable',i.chargeback_liable,'position',i.position
+          ) order by i.position) as items
+            from public.zp_allocation_rule_items i
+            left join public.zp_participants part on part.id=i.participant_id
+           where i.rule_id=r.id
+        ) rule_items on true
        where ($1::text is null or p.code=$1)
-       group by r.id,p.code,o.id
        order by p.code,r.event_type,r.organization_id nulls first,r.version desc
        limit 500
     `,[productCode??null]);
