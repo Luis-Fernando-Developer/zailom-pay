@@ -245,7 +245,7 @@ export async function registerEntityRoutes(app, pool) {
     const result = await pool.query(
       `select r.id, r.participant_id, p.display_name as participant_name,
               r.provider_code, r.external_recipient_id, r.onboarding_status,
-              r.kyc_status, r.last_synced_at, r.created_at, r.updated_at
+              r.kyc_status, r.kyc_url, r.kyc_url_expires_at, r.holder_verification_status, r.last_synced_at, r.created_at, r.updated_at
          from public.zp_provider_recipients r
          join public.zp_participants p on p.id = r.participant_id
         order by r.created_at desc
@@ -263,6 +263,12 @@ export async function registerEntityRoutes(app, pool) {
     const externalRecipientId = cleanText(body.externalRecipientId, 180);
     const onboardingStatus = body.onboardingStatus ?? "not_started";
     const kycStatus = body.kycStatus ?? "not_started";
+    const kycUrl = body.kycUrl === undefined || body.kycUrl === "" ? null : cleanText(body.kycUrl, 2000);
+    const kycUrlExpiresAt = body.kycUrlExpiresAt === undefined || body.kycUrlExpiresAt === "" ? null : body.kycUrlExpiresAt;
+    const holderVerificationStatus = body.holderVerificationStatus ?? "unknown";
+    if (body.kycUrl !== undefined && body.kycUrl !== "" && (!kycUrl || !/^https:\/\//i.test(kycUrl))) return reply.code(400).send({ error: "O link de KYC deve ser uma URL HTTPS válida." });
+    if (kycUrlExpiresAt !== null && (typeof kycUrlExpiresAt !== "string" || Number.isNaN(Date.parse(kycUrlExpiresAt)))) return reply.code(400).send({ error: "Validade do link KYC inválida." });
+    if (!["unknown","pending","verified","rejected"].includes(holderVerificationStatus)) return reply.code(400).send({ error: "Status de titularidade inválido." });
     if (!UUID_RE.test(id)) return reply.code(400).send({ error: "ID do participante inválido." });
     if (!providerCode || !/^[a-z0-9_-]{2,60}$/.test(providerCode)) return reply.code(400).send({ error: "providerCode inválido." });
     if (!ONBOARDING_STATUSES.has(onboardingStatus)) return reply.code(400).send({ error: "Status de onboarding inválido." });
@@ -277,16 +283,23 @@ export async function registerEntityRoutes(app, pool) {
       }
       const result = await client.query(
         `insert into public.zp_provider_recipients
-          (participant_id, provider_code, external_recipient_id, onboarding_status, kyc_status, last_synced_at)
-         values ($1, $2, $3, $4, $5, case when $3::text is null then null else now() end)
+          (participant_id, provider_code, external_recipient_id, onboarding_status, kyc_status,
+           kyc_url, kyc_url_expires_at, holder_verification_status, last_synced_at)
+         values ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8,
+           case when $3::text is null then null else now() end)
          on conflict (participant_id, provider_code) do update
            set external_recipient_id = excluded.external_recipient_id,
                onboarding_status = excluded.onboarding_status,
                kyc_status = excluded.kyc_status,
+               kyc_url = case when $9::boolean then excluded.kyc_url else zp_provider_recipients.kyc_url end,
+               kyc_url_expires_at = case when $10::boolean then excluded.kyc_url_expires_at else zp_provider_recipients.kyc_url_expires_at end,
+               holder_verification_status = excluded.holder_verification_status,
                last_synced_at = excluded.last_synced_at,
                updated_at = now()
-         returning id, participant_id, provider_code, external_recipient_id, onboarding_status, kyc_status, last_synced_at, updated_at`,
-        [id, providerCode, externalRecipientId, onboardingStatus, kycStatus],
+         returning id, participant_id, provider_code, external_recipient_id, onboarding_status, kyc_status,
+           kyc_url, kyc_url_expires_at, holder_verification_status, last_synced_at, updated_at`,
+        [id, providerCode, externalRecipientId, onboardingStatus, kycStatus, kycUrl, kycUrlExpiresAt,
+          holderVerificationStatus, body.kycUrl !== undefined, body.kycUrlExpiresAt !== undefined],
       );
       await audit(client, user.id, "provider_recipient_updated", { participantId: id, providerCode, recipientRecordId: result.rows[0].id });
       await client.query("COMMIT");
