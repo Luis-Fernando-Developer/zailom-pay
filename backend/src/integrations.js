@@ -111,9 +111,6 @@ export async function registerIntegrationRoutes(app, pool) {
     if (!Array.isArray(scopes) || !scopes.length || scopes.length > allowedScopes.size ||
         scopes.some(scope => !allowedScopes.has(scope)) || new Set(scopes).size !== scopes.length)
       return reply.code(400).send({error:"Informe permissões válidas e sem duplicidade."});
-    if (environment === "production" && process.env.Z2PAY_ENABLED !== "true")
-      return reply.code(409).send({error:"Habilite e valide o ambiente de produção do provedor antes de emitir uma credencial de produção."});
-
     const token = `zpk_${environment === "production" ? "live" : "test"}_${randomBytes(32).toString("base64url")}`;
     const prefix = token.slice(0, 18);
     const result = await pool.query(`
