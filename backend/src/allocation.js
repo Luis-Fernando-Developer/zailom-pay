@@ -237,7 +237,7 @@ export async function registerAllocationRoutes(app,pool){
         platformFeeMinor:fee.toString(),feeAllocationMode:ruleResult.rows[0].fee_allocation_mode,
         feeChargedTo:ruleResult.rows[0].fee_allocation_mode==="platform"?"zailom":"recipients",
         netMinor:netTotal.toString(),chargebackLiabilityMode:ruleResult.rows[0].chargeback_liability_mode,
-        allocations:finalAllocations,balanced:(netTotal+(ruleResult.rows[0].fee_allocation_mode==="platform"?fee:0n)).toString()===(ruleResult.rows[0].fee_allocation_mode==="platform"?gross: (BigInt(gross)-fee).toString())};
+        allocations:finalAllocations,balanced:netTotal===(ruleResult.rows[0].fee_allocation_mode==="platform"?BigInt(gross):(BigInt(gross)-fee))};
     }catch(e){return reply.code(422).send({error:e.message})}
   });
 }
