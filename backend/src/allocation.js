@@ -111,7 +111,7 @@ export async function registerAllocationRoutes(app,pool){
             left join public.zp_participants part on part.id=i.participant_id
            where i.rule_id=r.id
         ) rule_items on true
-       where ($1::text is null or p.code=$1)
+       where ($1::text is null or p.code::text=$1)
        order by p.code,r.event_type,r.organization_id nulls first,r.version desc
        limit 500
     `,[productCode??null]);
