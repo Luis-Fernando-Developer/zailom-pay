@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { getCurrentUser } from "./auth.js";
+import { z2payRequest } from "./providers/z2pay.js";
 
 const allowedScopes = new Set([
   "payments:read","payments:write",
@@ -60,6 +61,40 @@ export async function authenticateProductApiKey(pool, request, reply, requiredSc
 }
 
 export async function registerIntegrationRoutes(app, pool) {
+  app.post("/api/v1/admin/integrations/z2pay/connection-check", async (request, reply) => {
+    if (!await requireAdmin(pool, request, reply)) return;
+    if (process.env.Z2PAY_ENVIRONMENT !== "sandbox")
+      return reply.code(409).send({ error: "O teste de conexão está restrito ao sandbox." });
+    if (process.env.Z2PAY_ENABLED !== "true")
+      return reply.code(503).send({ error: "Habilite a integração Z2PAY no ambiente do backend para testar a conexão." });
+
+    try {
+      const response = await z2payRequest({
+        method: "GET",
+        path: "/transactions?page=1&limit=1"
+      });
+      return {
+        connected: true,
+        authenticated: true,
+        environment: "sandbox",
+        providerHttpStatus: response.status,
+        note: "Conexão autenticada. Nenhuma cobrança ou movimentação financeira foi criada."
+      };
+    } catch (error) {
+      request.log.warn({ code: error.code, status: error.status }, "Z2PAY sandbox connection check failed");
+      return reply.code(error.status === 401 ? 401 : 502).send({
+        connected: false,
+        authenticated: error.status !== 401,
+        environment: "sandbox",
+        providerHttpStatus: error.status ?? null,
+        code: error.code ?? "Z2PAY_CONNECTION_FAILED",
+        error: error.status === 401
+          ? "A Z2PAY recusou a credencial. Confira a API Key e o formato de autenticação."
+          : "Não foi possível concluir o teste de conexão com a Z2PAY."
+      });
+    }
+  });
+
   app.get("/api/v1/admin/integrations/status", async (request, reply) => {
     if (!await requireAdmin(pool, request, reply)) return;
     const [keys, connections] = await Promise.all([
