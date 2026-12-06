@@ -94,7 +94,7 @@ export async function registerProductRecipientRoutes(app,pool){
     const legalName=clean(b.legalName,180),tradeName=clean(b.tradeName,180);
     const displayName=clean(b.displayName??tradeName??legalName,180),email=clean(b.email,254)?.toLowerCase();
     const document=digits(b.taxId),externalUserId=clean(b.externalUserId??externalId,180);
-    const personName=clean(b.personName??b.ownerName??b.recipientName,180);
+    const personName=clean(b.personName??b.person_name??b.ownerName??b.owner_name??b.recipientName??b.recipient_name??b.fullName??b.full_name??b.holderName??b.holder_name??b.name,180);
     const recipientName=document.length===11?(personName??null):displayName;
     if(!externalId||!displayName||!emailOk(email)||![11,14].includes(document.length))return reply.code(400).send({error:"Informe externalOrganizationId, nome, e-mail e CPF/CNPJ válidos."});
     if(document.length===11&&!personName)return reply.code(400).send({error:"Para recebedor pessoa física (CPF), envie personName com o nome civil completo do titular. displayName/legalName são dados da empresa."});
