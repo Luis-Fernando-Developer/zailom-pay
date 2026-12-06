@@ -29,6 +29,12 @@ function sanitizeProviderText(value) {
     .replace(/\\b(?:\\d[ .-]?){11,14}\\b/g, "[DOCUMENT_REDACTED]")
     .slice(0, 1200);
 }
+function providerMessage(error) {
+  const issues = error?.details?.error?.issues;
+  const issueMessage = Array.isArray(issues) ? issues.find(item => typeof item?.message === "string")?.message : null;
+  const message = issueMessage ?? error?.details?.error?.message ?? error?.details?.message ?? error?.message;
+  return typeof message === "string" ? message : "Falha de validação retornada pela Z2PAY.";
+}
 function sanitizeProviderDetails(value, key = "", depth = 0) {
   if (SENSITIVE_PROVIDER_KEY.test(key)) return "[REDACTED]";
   if (value == null || typeof value === "boolean" || typeof value === "number") return value;
@@ -49,13 +55,16 @@ const safeError=e=>({
 async function processRecipientOperation(pool,operationId,log){
   const op=await pool.query("select id,idempotency_key,status from public.zp_provider_operations where id=$1 and operation_type='recipient.create'",[operationId]);
   if(!op.rowCount||op.rows[0].status==="succeeded")return;
-  const pResult=await pool.query("select p.id,p.display_name,p.email,p.tax_id from public.zp_participants p where p.id=(select nullif(request_payload->>'participantId','')::uuid from public.zp_provider_operations where id=$1)",[operationId]);
+  const pResult=await pool.query("select p.id,p.display_name,p.email,p.tax_id,coalesce(nullif(p.metadata->>'personName',''),p.display_name) as recipient_name from public.zp_participants p where p.id=(select nullif(request_payload->>'participantId','')::uuid from public.zp_provider_operations where id=$1)",[operationId]);
   if(!pResult.rowCount)throw new Error("Participante vinculado não encontrado.");
   const p=pResult.rows[0],document=digits(p.tax_id);
   if(!emailOk(p.email)||![11,14].includes(document.length))throw new Error("Participante precisa de e-mail e CPF/CNPJ válidos.");
+  if(document.length===11 && (!p.recipient_name || /\\b(empresa|comercio|comércio|industria|indústria|ltda|me|eireli|holding)\\b/i.test(p.recipient_name))) {
+    throw new Error("Para CPF, informe o nome civil do titular no campo personName.");
+  }
   try{
     const response=await z2payRequest({method:"POST",path:"/recipients",idempotencyKey:op.rows[0].idempotency_key,
-      body:{name:p.display_name,email:p.email,document,type:document.length===11?"individual":"company"}});
+      body:{name:p.recipient_name,email:p.email,document,type:document.length===11?"individual":"company"}});
     const recipient=response.data?.data??response.data;
     if(typeof recipient?.id!=="string"||!recipient.id.startsWith("rec_"))throw new Error("Resposta da Z2PAY sem ID de recebedor válido.");
     await pool.query("insert into public.zp_provider_recipients(participant_id,provider_code,external_recipient_id,onboarding_status,kyc_status,last_synced_at) values($1,'z2pay',$2,'pending','pending',now()) on conflict(participant_id,provider_code) do update set external_recipient_id=excluded.external_recipient_id,onboarding_status='pending',kyc_status='pending',last_synced_at=now(),updated_at=now()",[p.id,recipient.id]);
@@ -67,7 +76,7 @@ async function processRecipientOperation(pool,operationId,log){
     const diagnosticPayload = {
       httpStatus: error.status ?? null,
       providerCode: info.code,
-      providerMessage: sanitizeProviderText(error.message ?? ""),
+      providerMessage: sanitizeProviderText(providerMessage(error)),
       details: sanitizeProviderDetails(error.details ?? null)
     };
     await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,response_payload=$5::jsonb,next_attempt_at=case when $6 then now()+($7::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,JSON.stringify(diagnosticPayload),attempt<12,delay]);
@@ -85,7 +94,10 @@ export async function registerProductRecipientRoutes(app,pool){
     const legalName=clean(b.legalName,180),tradeName=clean(b.tradeName,180);
     const displayName=clean(b.displayName??tradeName??legalName,180),email=clean(b.email,254)?.toLowerCase();
     const document=digits(b.taxId),externalUserId=clean(b.externalUserId??externalId,180);
+    const personName=clean(b.personName??b.ownerName??b.recipientName,180);
+    const recipientName=document.length===11?(personName??null):displayName;
     if(!externalId||!displayName||!emailOk(email)||![11,14].includes(document.length))return reply.code(400).send({error:"Informe externalOrganizationId, nome, e-mail e CPF/CNPJ válidos."});
+    if(document.length===11&&!personName)return reply.code(400).send({error:"Para recebedor pessoa física (CPF), envie personName com o nome civil completo do titular. displayName/legalName são dados da empresa."});
     const client=await pool.connect();let participantId,operationId;
     try{
       await client.query("begin");
@@ -95,12 +107,12 @@ export async function registerProductRecipientRoutes(app,pool){
       if(link.rowCount){
         organizationId=link.rows[0].organization_id;participantId=link.rows[0].participant_id;
         await client.query("update public.zp_organizations set legal_name=coalesce($2,legal_name),trade_name=coalesce($3,trade_name),tax_id=$4,updated_at=now() where id=$1",[organizationId,legalName,tradeName,document]);
-        await client.query("update public.zp_participants set display_name=$2,email=$3,tax_id=$4,external_user_id=$5,updated_at=now() where id=$1",[participantId,displayName,email,document,externalUserId]);
+        await client.query("update public.zp_participants set display_name=$2,email=$3,tax_id=$4,external_user_id=$5,participant_type=$6,metadata=case when $7::text is not null then coalesce(metadata,'{}'::jsonb)||jsonb_build_object('personName',$7::text) else coalesce(metadata,'{}'::jsonb) end,updated_at=now() where id=$1",[participantId,recipientName,email,document,externalUserId,document.length===11?"individual":"company",personName]);
       }else{
         const existing=await client.query("select id from public.zp_organizations where tax_id=$1 limit 1",[document]);
         if(existing.rowCount)organizationId=existing.rows[0].id;
         else{const org=await client.query("insert into public.zp_organizations(legal_name,trade_name,tax_id) values($1,$2,$3) returning id",[legalName??displayName,tradeName??displayName,document]);organizationId=org.rows[0].id;}
-        const part=await client.query("insert into public.zp_participants(organization_id,external_user_id,participant_type,display_name,email,tax_id) values($1,$2,'company',$3,$4,$5) returning id",[organizationId,externalUserId,displayName,email,document]);
+        const part=await client.query("insert into public.zp_participants(organization_id,external_user_id,participant_type,display_name,email,tax_id,metadata) values($1,$2,$3,$4,$5,$6,$7::jsonb) returning id",[organizationId,externalUserId,document.length===11?"individual":"company",recipientName,email,document,JSON.stringify(personName?{personName}:{})]);
         participantId=part.rows[0].id;
         await client.query("insert into public.zp_product_organization_links(product_id,external_organization_id,organization_id,participant_id) values($1,$2,$3,$4)",[product.id,externalId,organizationId,participantId]);
       }
