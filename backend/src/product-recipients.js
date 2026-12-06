@@ -13,7 +13,7 @@ const mapStatus = value => {
   if(["action_required","pending_documents","needs_action","documents_required"].includes(s))return "action_required";
   if(["under_review","in_review","processing","analysis"].includes(s))return "under_review";
   if(["suspended","blocked"].includes(s))return "suspended";
-  if(["pending","created","waiting"].includes(s))return "pending";
+  if(["pending","created","waiting","new"].includes(s))return "pending";
   return null;
 };
 async function requireAdmin(pool,request,reply){
@@ -170,8 +170,9 @@ export async function registerProductRecipientRoutes(app,pool){
   app.post("/api/v1/recipients/:participantId/sync",async(request,reply)=>{
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
     const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
-    const linked=await pool.query("select r.id,r.external_recipient_id from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
+    const linked=await pool.query("select r.id,r.external_recipient_id,r.kyc_status,p.metadata->>'kycSimulation' as kyc_simulation from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' join public.zp_participants p on p.id=l.participant_id where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
     if(!linked.rowCount)return reply.code(409).send({error:"Recebedor ainda não vinculado à Z2PAY."});
+    if(product.environment==="sandbox"&&linked.rows[0].kyc_simulation==="true")return {synced:true,simulation:true,providerStatus:null,mappedStatus:linked.rows[0].kyc_status};
     try{
       const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(linked.rows[0].external_recipient_id)});
       const data=response.data?.data??response.data,status=data?.status??data?.kycStatus??data?.kyc_status,mapped=mapStatus(status);
@@ -202,7 +203,7 @@ export function startRecipientStatusSyncWorker(pool,log){
     if(running||process.env.Z2PAY_ENABLED!=="true"||process.env.Z2PAY_ENVIRONMENT!=="sandbox")return;
     running=true;
     try{
-      const stale=await pool.query("select id,external_recipient_id,participant_id from public.zp_provider_recipients where provider_code=$1 and external_recipient_id is not null and kyc_status::text=any($2::text[]) and (last_synced_at is null or last_synced_at<now()-$3::interval) order by last_synced_at nulls first limit 5",["z2pay",["pending","under_review","action_required"],"15 minutes"]);
+      const stale=await pool.query("select r.id,r.external_recipient_id,r.participant_id from public.zp_provider_recipients r join public.zp_participants p on p.id=r.participant_id where r.provider_code=$1 and r.external_recipient_id is not null and r.kyc_status::text=any($2::text[]) and coalesce(p.metadata->>'kycSimulation','false')<>'true' and (r.last_synced_at is null or r.last_synced_at<now()-$3::interval) order by r.last_synced_at nulls first limit 5",["z2pay",["pending","under_review","action_required"],"15 minutes"]);
       for(const recipient of stale.rows){
         try{
           const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(recipient.external_recipient_id)});
