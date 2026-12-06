@@ -164,12 +164,14 @@ export async function registerEntityRoutes(app, pool) {
     if (!user) return;
     const body = request.body ?? {};
     const displayName = cleanText(body.displayName, 180);
+    const personName = cleanText(body.personName, 180);
     const email = body.email === undefined || body.email === null || body.email === "" ? null : cleanText(body.email, 254)?.toLowerCase();
     const taxId = normalizeTaxId(body.taxId);
     const organizationId = body.organizationId ?? null;
     const participantType = body.participantType;
     const externalUserId = cleanText(body.externalUserId, 180);
     if (!displayName) return reply.code(400).send({ error: "Informe o nome do participante." });
+    if (taxId?.length === 11 && !personName) return reply.code(400).send({ error: "Para CPF, informe o nome civil completo do titular no campo Nome civil (pessoa física)." });
     if (!PARTICIPANT_TYPES.has(participantType)) return reply.code(400).send({ error: "Tipo de participante inválido." });
     if (email && !validEmail(email)) return reply.code(400).send({ error: "E-mail inválido." });
     if (taxId === undefined) return reply.code(400).send({ error: "CPF/CNPJ deve conter 11 ou 14 dígitos." });
@@ -186,10 +188,10 @@ export async function registerEntityRoutes(app, pool) {
       }
       const result = await client.query(
         `insert into public.zp_participants
-          (organization_id, external_user_id, participant_type, display_name, email, tax_id)
-         values ($1, $2, $3, $4, $5, $6)
-         returning id, organization_id, external_user_id, participant_type, display_name, email, tax_id, kyc_status, status, created_at`,
-        [organizationId, externalUserId, participantType, displayName, email, taxId],
+          (organization_id, external_user_id, participant_type, display_name, email, tax_id, metadata)
+         values ($1, $2, $3, $4, $5, $6, $7::jsonb)
+         returning id, organization_id, external_user_id, participant_type, display_name, email, tax_id, metadata->>'personName' as person_name, kyc_status, status, created_at`,
+        [organizationId, externalUserId, participantType, displayName, email, taxId, JSON.stringify(personName ? { personName } : {})],
       );
       await audit(client, user.id, "participant_created", { participantId: result.rows[0].id, organizationId });
       await client.query("COMMIT");
@@ -209,16 +211,17 @@ export async function registerEntityRoutes(app, pool) {
     if (!UUID_RE.test(id)) return reply.code(400).send({ error: "ID do participante inválido." });
     const body = request.body ?? {};
     const displayName = body.displayName === undefined ? undefined : cleanText(body.displayName, 180);
+    const personName = body.personName === undefined ? undefined : cleanText(body.personName, 180);
     const email = body.email === undefined ? undefined : (body.email === null || body.email === "" ? null : cleanText(body.email, 254)?.toLowerCase());
     const taxId = body.taxId === undefined ? undefined : normalizeTaxId(body.taxId);
     const status = body.status;
     const kycStatus = body.kycStatus;
-    if (displayName === null) return reply.code(400).send({ error: "Nome inválido." });
+    if (displayName === null || personName === null) return reply.code(400).send({ error: "Nome inválido." });
     if (email && !validEmail(email)) return reply.code(400).send({ error: "E-mail inválido." });
     if (taxId === undefined && body.taxId !== undefined) return reply.code(400).send({ error: "CPF/CNPJ deve conter 11 ou 14 dígitos." });
     if (status !== undefined && !RECORD_STATUSES.has(status)) return reply.code(400).send({ error: "Status inválido." });
     if (kycStatus !== undefined && !KYC_STATUSES.has(kycStatus)) return reply.code(400).send({ error: "Status de KYC inválido." });
-    if ([displayName, email, taxId, status, kycStatus].every(value => value === undefined)) return reply.code(400).send({ error: "Nenhum campo válido para atualizar." });
+    if ([displayName, personName, email, taxId, status, kycStatus].every(value => value === undefined)) return reply.code(400).send({ error: "Nenhum campo válido para atualizar." });
     const result = await pool.query(
       `update public.zp_participants
           set display_name = coalesce($2, display_name),
@@ -226,10 +229,11 @@ export async function registerEntityRoutes(app, pool) {
               tax_id = case when $5::boolean then $6 else tax_id end,
               status = coalesce($7, status),
               kyc_status = coalesce($8, kyc_status),
+              metadata = case when $9::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object('personName',$10::text) else metadata end,
               updated_at = now()
         where id = $1
-        returning id, organization_id, participant_type, display_name, email, tax_id, kyc_status, status, updated_at`,
-      [id, displayName ?? null, body.email !== undefined, email ?? null, body.taxId !== undefined, taxId ?? null, status ?? null, kycStatus ?? null],
+        returning id, organization_id, participant_type, display_name, email, tax_id, metadata->>'personName' as person_name, kyc_status, status, updated_at`,
+      [id, displayName ?? null, body.email !== undefined, email ?? null, body.taxId !== undefined, taxId ?? null, status ?? null, kycStatus ?? null, body.personName !== undefined, personName ?? null],
     );
     if (!result.rowCount) return reply.code(404).send({ error: "Participante não encontrado." });
     await pool.query(
