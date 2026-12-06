@@ -229,14 +229,13 @@ export async function registerEntityRoutes(app, pool) {
               tax_id = case when $5::boolean then $6 else tax_id end,
               status = coalesce($7, status),
               kyc_status = coalesce($8, kyc_status),
-              metadata = case
-                when $11::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object(
+              metadata = coalesce(metadata,'{}'::jsonb)
+                || case when $9::boolean then jsonb_build_object('personName',$10::text) else '{}'::jsonb end
+                || case when $11::boolean then jsonb_build_object(
                   'kycSimulation', true,
                   'kycSimulationStatus', $8::text,
                   'kycSimulationAt', now()::text
-                )
-                when $9::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object('personName',$10::text)
-                else metadata end,
+                ) else '{}'::jsonb end,
               updated_at = now()
         where id = $1
         returning id, organization_id, participant_type, display_name, email, tax_id, metadata->>'personName' as person_name, kyc_status, status, updated_at`,
