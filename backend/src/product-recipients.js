@@ -25,8 +25,8 @@ async function requireAdmin(pool,request,reply){
 const SENSITIVE_PROVIDER_KEY = /document|tax.?id|cpf|cnpj|e.?mail|name|phone|mobile|address|birth|account|bank|pix|holder|password|token|secret/i;
 function sanitizeProviderText(value) {
   return String(value ?? "")
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi, "[EMAIL_REDACTED]")
-    .replace(/\\b(?:\\d[ .-]?){11,14}\\b/g, "[DOCUMENT_REDACTED]")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[EMAIL_REDACTED]")
+    .replace(/\b(?:\\d[ .-]?){11,14}\b/g, "[DOCUMENT_REDACTED]")
     .slice(0, 1200);
 }
 function providerMessage(error) {
@@ -59,7 +59,7 @@ async function processRecipientOperation(pool,operationId,log){
   if(!pResult.rowCount)throw new Error("Participante vinculado não encontrado.");
   const p=pResult.rows[0],document=digits(p.tax_id);
   if(!emailOk(p.email)||![11,14].includes(document.length))throw new Error("Participante precisa de e-mail e CPF/CNPJ válidos.");
-  if(document.length===11 && (!p.recipient_name || /\\b(empresa|comercio|comércio|industria|indústria|ltda|me|eireli|holding)\\b/i.test(p.recipient_name))) {
+  if(document.length===11 && (!p.recipient_name || /\b(empresa|comercio|comércio|industria|indústria|ltda|me|eireli|holding)\b/i.test(p.recipient_name))) {
     throw new Error("Para CPF, informe o nome civil do titular no campo personName.");
   }
   try{
