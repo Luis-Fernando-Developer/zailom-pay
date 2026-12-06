@@ -145,7 +145,7 @@ export async function registerEntityRoutes(app, pool) {
     const result = await pool.query(
       `select p.id, p.organization_id, o.trade_name as organization_name,
               p.external_user_id, p.participant_type, p.display_name, p.email, p.tax_id,
-              p.kyc_status, p.status, p.created_at, p.updated_at
+              p.metadata->>'personName' as person_name, p.kyc_status, p.status, p.created_at, p.updated_at
          from public.zp_participants p
          left join public.zp_organizations o on o.id = p.organization_id
         where ($1::uuid is null or p.organization_id = $1)
