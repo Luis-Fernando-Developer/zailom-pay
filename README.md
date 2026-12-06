@@ -118,7 +118,7 @@ Configuração no Portainer (segredos somente no ambiente do container):
 - `Z2PAY_ENVIRONMENT=sandbox`.
 - `Z2PAY_API_BASE_URL` — URL base copiada da documentação/conta Z2PAY para o ambiente selecionado.
 - `Z2PAY_API_KEY` — API key da Z2PAY, nunca enviada ao frontend.
-- Autenticação atual configurada no transporte: `Authorization: Bearer <Z2PAY_API_KEY>` (a documentação OpenAPI arquivada ainda descreve `x-api-key`; validar com a documentação vigente da conta).
+- Autenticação confirmada no Sandbox da conta: `x-api-key: <Z2PAY_API_KEY>`. Teste somente leitura em `/transactions?page=1&limit=1`: `x-api-key` retornou HTTP 200 e `Authorization: Bearer` retornou HTTP 401.
 - `Z2PAY_WEBHOOK_SECRET` — segredo de assinatura dos webhooks.
 
 O painel `/panel/integracoes` emite credenciais internas independentes para Booking, Flow e Orbit. Cada chave tem ambiente, permissões e revogação própria. O segredo completo é exibido somente uma vez.
