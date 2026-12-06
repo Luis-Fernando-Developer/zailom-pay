@@ -27,7 +27,8 @@ export async function z2payRequest({method="GET",path,body,idempotencyKey,timeou
   const url = new URL(path.slice(1), base);
   if (url.origin !== base.origin) throw new Error("Destino externo inválido.");
 
-  const headers = {accept:"application/json",authorization:`Bearer ${apiKey}`};
+  // Confirmado no Sandbox da conta: x-api-key retorna HTTP 200; Bearer retorna 401.
+  const headers = {accept:"application/json","x-api-key":apiKey};
   if (body !== undefined) headers["content-type"]="application/json";
   if (idempotencyKey) headers["idempotency-key"]=idempotencyKey;
   const response = await fetch(url, {
