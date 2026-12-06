@@ -122,7 +122,7 @@ export async function registerProductRecipientRoutes(app,pool){
     try{
       const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(linked.rows[0].external_recipient_id)});
       const data=response.data?.data??response.data,status=data?.status??data?.kycStatus??data?.kyc_status,mapped=mapStatus(status);
-      if(mapped){await pool.query("update public.zp_provider_recipients set onboarding_status=$2,kyc_status=$2,last_synced_at=now(),updated_at=now() where id=$1",[linked.rows[0].id,mapped]);await pool.query("update public.zp_participants set kyc_status=$2,updated_at=now() where id=$1",[id,mapped]);}
+      if(mapped){await pool.query("update public.zp_provider_recipients set onboarding_status=$2::text,kyc_status=$2::public.zp_kyc_status,last_synced_at=now(),updated_at=now() where id=$1",[linked.rows[0].id,mapped]);await pool.query("update public.zp_participants set kyc_status=$2::public.zp_kyc_status,updated_at=now() where id=$1",[id,mapped]);}
       else await pool.query("update public.zp_provider_recipients set last_synced_at=now(),updated_at=now() where id=$1",[linked.rows[0].id]);
       return {synced:true,providerStatus:status??null,mappedStatus:mapped};
     }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_SYNC_FAILED"});}
@@ -155,8 +155,8 @@ export function startRecipientStatusSyncWorker(pool,log){
           const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(recipient.external_recipient_id)});
           const data=response.data?.data??response.data,status=data?.status??data?.kycStatus??data?.kyc_status,mapped=mapStatus(status);
           if(mapped){
-            await pool.query("update public.zp_provider_recipients set onboarding_status=$2,kyc_status=$2,last_synced_at=now(),updated_at=now() where id=$1",[recipient.id,mapped]);
-            await pool.query("update public.zp_participants set kyc_status=$2,updated_at=now() where id=$1",[recipient.participant_id,mapped]);
+            await pool.query("update public.zp_provider_recipients set onboarding_status=$2::text,kyc_status=$2::public.zp_kyc_status,last_synced_at=now(),updated_at=now() where id=$1",[recipient.id,mapped]);
+            await pool.query("update public.zp_participants set kyc_status=$2::public.zp_kyc_status,updated_at=now() where id=$1",[recipient.participant_id,mapped]);
           }else await pool.query("update public.zp_provider_recipients set last_synced_at=now(),updated_at=now() where id=$1",[recipient.id]);
         }catch(error){log?.warn({recipientId:recipient.id,code:error.code??"unknown"},"Recipient KYC synchronization failed");}
       }
