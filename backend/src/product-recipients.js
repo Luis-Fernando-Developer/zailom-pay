@@ -22,7 +22,29 @@ async function requireAdmin(pool,request,reply){
   if(!["superadmin","admin"].includes(user.role)){reply.code(403).send({error:"Permissão insuficiente."});return null;}
   return user;
 }
-const safeError=e=>({code:e.code??"Z2PAY_REQUEST_FAILED",message:e.status?"Z2PAY respondeu HTTP "+e.status+".":"Não foi possível confirmar a operação na Z2PAY."});
+const SENSITIVE_PROVIDER_KEY = /document|tax.?id|cpf|cnpj|e.?mail|name|phone|mobile|address|birth|account|bank|pix|holder|password|token|secret/i;
+function sanitizeProviderText(value) {
+  return String(value ?? "")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi, "[EMAIL_REDACTED]")
+    .replace(/\\b(?:\\d[ .-]?){11,14}\\b/g, "[DOCUMENT_REDACTED]")
+    .slice(0, 1200);
+}
+function sanitizeProviderDetails(value, key = "", depth = 0) {
+  if (SENSITIVE_PROVIDER_KEY.test(key)) return "[REDACTED]";
+  if (value == null || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") return sanitizeProviderText(value);
+  if (depth >= 5) return "[TRUNCATED]";
+  if (Array.isArray(value)) return value.slice(0, 20).map(item => sanitizeProviderDetails(item, "", depth + 1));
+  if (typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).slice(0, 40).map(([childKey, childValue]) =>
+      [childKey, sanitizeProviderDetails(childValue, childKey, depth + 1)]));
+  }
+  return String(value).slice(0, 200);
+}
+const safeError=e=>({
+  code:e.code??"Z2PAY_REQUEST_FAILED",
+  message:e.status?"Z2PAY respondeu HTTP "+e.status+".":"Não foi possível confirmar a operação na Z2PAY."
+});
 
 async function processRecipientOperation(pool,operationId,log){
   const op=await pool.query("select id,idempotency_key,status from public.zp_provider_operations where id=$1 and operation_type='recipient.create'",[operationId]);
@@ -42,8 +64,14 @@ async function processRecipientOperation(pool,operationId,log){
   }catch(error){
     const info=safeError(error),attempt=Number((await pool.query("select attempts from public.zp_provider_operations where id=$1",[operationId])).rows[0]?.attempts??1);
     const delay=Math.min(60,Math.max(1,2**Math.min(attempt,6)));
-    await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,next_attempt_at=case when $5 then now()+($6::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,attempt<12,delay]);
-    log?.warn({operationId,code:info.code,status:error.status??null},"Recipient creation will be retried");
+    const diagnosticPayload = {
+      httpStatus: error.status ?? null,
+      providerCode: info.code,
+      providerMessage: sanitizeProviderText(error.message ?? ""),
+      details: sanitizeProviderDetails(error.details ?? null)
+    };
+    await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,response_payload=$5::jsonb,next_attempt_at=case when $6 then now()+($7::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,JSON.stringify(diagnosticPayload),attempt<12,delay]);
+    log?.warn({operationId,code:info.code,status:error.status??null,providerDetails:diagnosticPayload},"Recipient creation will be retried");
     throw error;
   }
 }
