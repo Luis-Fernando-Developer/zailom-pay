@@ -139,6 +139,22 @@ Rotas administrativas:
 Credenciais internas de produto usam `Authorization: Bearer zpk_test_...` ou `zpk_live_...`. A API retorna produto, ambiente e escopos em `GET /api/v1/integrations/me`. Somente o hash da chave é persistido.
 
 
+### Onboarding automático de recebedores por produto
+
+O cadastro de empresas é iniciado pelo produto (Booking, Flow ou Orbit), nunca pelo empresário no painel administrativo do Pay. Cada produto usa sua própria API key máquina-a-máquina com os escopos `recipients:write` e `recipients:read`.
+
+Rotas de integração:
+- `POST /api/v1/recipients` — cria/vincula a empresa e o participante no Pay usando `externalOrganizationId` estável do produto; solicita a criação mínima do recebedor na Z2PAY.
+- `GET /api/v1/recipients/:participantId` — consulta o vínculo, status de cadastro e KYC.
+- `POST /api/v1/recipients/:participantId/kyc-link` — gera link individual de KYC. A URL é efêmera e deve ser apresentada pelo produto ao empresário; não é armazenada no Pay.
+- `POST /api/v1/recipients/:participantId/sync` — solicita sincronização imediata do status na Z2PAY.
+
+O cadastro mínimo enviado à Z2PAY contém somente nome, e-mail, documento e tipo. Dados bancários/endereço não são enviados parcialmente; o empresário conclui as informações exigidas no formulário hospedado de KYC. O mesmo documento pode ser reaproveitado pelo provedor quando já estiver cadastrado em outra conta, conforme contrato da Z2PAY.
+
+Falhas temporárias não bloqueiam o cadastro no produto: a operação fica registrada no diário idempotente e o worker tenta novamente com a mesma chave. Outro worker consulta periodicamente recebedores pendentes/em análise e sincroniza os estados conhecidos para o participante. O Pay não cria usuário, senha ou acesso de painel para o empresário.
+
+A ativação de regras de distribuição continua bloqueada até todos os recebedores da regra estarem vinculados e aprovados. O ambiente desta etapa permanece restrito ao Sandbox.
+
 ### Webhook Z2PAY
 
 - Endpoint público: `POST https://api-pay.zailom.com/api/v1/webhooks/z2pay`.
