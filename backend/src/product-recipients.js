@@ -135,7 +135,7 @@ export function startRecipientRetryWorker(pool,log){
     if(running||process.env.Z2PAY_ENABLED!=="true"||process.env.Z2PAY_ENVIRONMENT!=="sandbox")return;
     running=true;
     try{
-      const picked=await pool.query("with candidates as (select id from public.zp_provider_operations where provider_code='z2pay' and operation_type='recipient.create' and status in ('queued','failed','unknown') and attempts<12 and coalesce(next_attempt_at,updated_at)<=now() order by coalesce(next_attempt_at,updated_at),created_at for update skip locked limit 5) update public.zp_provider_operations o set status='processing',attempts=o.attempts+1,last_attempt_at=now(),updated_at=now() from candidates c where o.id=c.id returning o.id");
+      const picked=await pool.query("with candidates as (select id from public.zp_provider_operations where provider_code='z2pay' and operation_type='recipient.create' and (status in ('queued','failed','unknown') or (status='processing' and updated_at<now()-interval '5 minutes')) and attempts<12 and coalesce(next_attempt_at,updated_at)<=now() order by coalesce(next_attempt_at,updated_at),created_at for update skip locked limit 5) update public.zp_provider_operations o set status='processing',attempts=o.attempts+1,last_attempt_at=now(),updated_at=now() from candidates c where o.id=c.id returning o.id");
       for(const row of picked.rows){try{await processRecipientOperation(pool,row.id,log);}catch(error){log?.warn({operationId:row.id,code:error.code??"unknown"},"Recipient retry failed");}}
     }catch(error){log?.error({err:error},"Recipient retry worker failed");}
     finally{running=false;}
