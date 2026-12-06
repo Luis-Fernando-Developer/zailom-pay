@@ -229,19 +229,39 @@ export async function registerEntityRoutes(app, pool) {
               tax_id = case when $5::boolean then $6 else tax_id end,
               status = coalesce($7, status),
               kyc_status = coalesce($8, kyc_status),
-              metadata = case when $9::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object('personName',$10::text) else metadata end,
+              metadata = case
+                when $11::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object(
+                  'kycSimulation', true,
+                  'kycSimulationStatus', $8::text,
+                  'kycSimulationAt', now()::text
+                )
+                when $9::boolean then coalesce(metadata,'{}'::jsonb) || jsonb_build_object('personName',$10::text)
+                else metadata end,
               updated_at = now()
         where id = $1
         returning id, organization_id, participant_type, display_name, email, tax_id, metadata->>'personName' as person_name, kyc_status, status, updated_at`,
-      [id, displayName ?? null, body.email !== undefined, email ?? null, body.taxId !== undefined, taxId ?? null, status ?? null, kycStatus ?? null, body.personName !== undefined, personName ?? null],
+      [id, displayName ?? null, body.email !== undefined, email ?? null, body.taxId !== undefined, taxId ?? null, status ?? null, kycStatus ?? null, body.personName !== undefined, personName ?? null, body.kycStatus !== undefined && process.env.Z2PAY_ENVIRONMENT === "sandbox"],
     );
     if (!result.rowCount) return reply.code(404).send({ error: "Participante não encontrado." });
+    const simulatedKyc = body.kycStatus !== undefined && process.env.Z2PAY_ENVIRONMENT === "sandbox";
+    if (simulatedKyc) {
+      await pool.query(
+        `update public.zp_provider_recipients
+            set kyc_status=$2::public.zp_kyc_status,
+                onboarding_status=$2::text,
+                last_synced_at=now(),
+                updated_at=now()
+          where participant_id=$1 and provider_code='z2pay'`,
+        [id, kycStatus],
+      );
+    }
     await pool.query(
       `insert into public.zp_auth_audit (user_id, event_type, metadata)
-       values ($1, 'participant_updated', $2::jsonb)`,
-      [user.id, JSON.stringify({ participantId: id, fields: Object.keys(body) })],
+       values ($1, $2, $3::jsonb)`,
+      [user.id, simulatedKyc ? "participant_kyc_simulated" : "participant_updated",
+       JSON.stringify({ participantId: id, fields: Object.keys(body), simulation: simulatedKyc, status: simulatedKyc ? kycStatus : undefined })],
     );
-    return { participant: result.rows[0] };
+    return { participant: result.rows[0], ...(simulatedKyc ? { kycSimulation: true, providerStatusUnchanged: true } : {}) };
   });
 
   app.get("/api/v1/admin/provider-recipients", async (request, reply) => {
