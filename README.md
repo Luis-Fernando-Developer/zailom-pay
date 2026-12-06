@@ -70,7 +70,8 @@ O arquivo .env.example documenta as variáveis. Em Portainer, cadastre os valore
 - [ ] Serviços de pagamentos, recebíveis e saques reais.
 - [x] Transporte seguro Z2PAY com API key no backend e ambiente configurável (sem endpoints financeiros ativados até validar contratos).
 - [x] Gestão de credenciais máquina-a-máquina isoladas por produto (Booking, Flow e Orbit).
-- [ ] Operações reais do adaptador Z2PAY (recebedores, pagamentos, saques, antecipações e webhooks) após validar os contratos OpenAPI no sandbox.
+- [x] Adaptador Z2PAY para cadastro automático de recebedores, geração de link KYC, consulta de status e retentativas idempotentes no Sandbox.
+- [ ] Cobranças Pix/cartão, saques, antecipações e processamento financeiro automatizado de webhooks após homologação dos contratos no Sandbox.
 - [ ] Integração com Booking, Flow e Orbit usando chaves próprias por produto.
 
 O painel já consulta indicadores reais do banco. A API do ledger permite registrar lançamentos contábeis internos balanceados, com idempotência e histórico imutável. Isso não inicia pagamentos, não cria saldo sacável e não movimenta dinheiro. A integração com provedores, liquidação, distribuição e saques permanece desativada até que os fluxos contratuais e técnicos sejam definidos.
