@@ -4,8 +4,8 @@ import { z2payRequest } from "./providers/z2pay.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const clean = (v, max=180) => typeof v === "string" && v.trim() ? v.trim().slice(0,max) : null;
-const emailOk = v => typeof v === "string" && v.length <= 254 && /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v);
-const digits = v => typeof v === "string" ? v.replace(/\\D/g,"") : "";
+const emailOk = v => typeof v === "string" && v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+const digits = v => typeof v === "string" ? v.replace(/\D/g,"") : "";
 const mapStatus = value => {
   const s=String(value??"").toLowerCase();
   if(["approved","active","verified","completed"].includes(s))return "approved";
