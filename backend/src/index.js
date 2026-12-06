@@ -19,6 +19,7 @@ import { registerIntegrationRoutes } from "./integrations.js";
 import { registerAllocationRoutes } from "./allocation.js";
 import { registerZ2PayWebhookRoutes } from "./z2pay-webhooks.js";
 import { registerZ2PayRecipientRoutes } from "./z2pay-recipients.js";
+import { registerProductRecipientRoutes, startRecipientRetryWorker } from "./product-recipients.js";
 
 const { Pool } = pg;
 const app = Fastify({
@@ -44,7 +45,7 @@ const pool = new Pool({
 
 async function runMigrations() {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane", "009_allocation_engine", "010_ledger_reversals", "011_payment_lifecycle"];
+  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane", "009_allocation_engine", "010_ledger_reversals", "011_payment_lifecycle", "012_product_recipient_onboarding"];
   const client = await pool.connect();
 
   try {
@@ -345,6 +346,9 @@ try {
   await registerAllocationRoutes(app, pool);
   await registerZ2PayWebhookRoutes(app, pool);
   await registerZ2PayRecipientRoutes(app, pool);
+  await registerProductRecipientRoutes(app, pool);
+  const stopRecipientRetryWorker = startRecipientRetryWorker(pool, app.log);
+  app.addHook("onClose", async () => stopRecipientRetryWorker());
 
   await app.listen({ port, host });
 } catch (error) {
