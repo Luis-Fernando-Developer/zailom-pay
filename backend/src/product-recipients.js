@@ -142,3 +142,26 @@ export function startRecipientRetryWorker(pool,log){
   };
   const timer=setInterval(tick,15000);timer.unref?.();void tick();return ()=>clearInterval(timer);
 }
+
+export function startRecipientStatusSyncWorker(pool,log){
+  let running=false;
+  const tick=async()=>{
+    if(running||process.env.Z2PAY_ENABLED!=="true"||process.env.Z2PAY_ENVIRONMENT!=="sandbox")return;
+    running=true;
+    try{
+      const stale=await pool.query("select id,external_recipient_id,participant_id from public.zp_provider_recipients where provider_code=$1 and external_recipient_id is not null and kyc_status::text=any($2::text[]) and (last_synced_at is null or last_synced_at<now()-$3::interval) order by last_synced_at nulls first limit 5",["z2pay",["pending","under_review","action_required"],"15 minutes"]);
+      for(const recipient of stale.rows){
+        try{
+          const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(recipient.external_recipient_id)});
+          const data=response.data?.data??response.data,status=data?.status??data?.kycStatus??data?.kyc_status,mapped=mapStatus(status);
+          if(mapped){
+            await pool.query("update public.zp_provider_recipients set onboarding_status=$2,kyc_status=$2,last_synced_at=now(),updated_at=now() where id=$1",[recipient.id,mapped]);
+            await pool.query("update public.zp_participants set kyc_status=$2,updated_at=now() where id=$1",[recipient.participant_id,mapped]);
+          }else await pool.query("update public.zp_provider_recipients set last_synced_at=now(),updated_at=now() where id=$1",[recipient.id]);
+        }catch(error){log?.warn({recipientId:recipient.id,code:error.code??"unknown"},"Recipient KYC synchronization failed");}
+      }
+    }catch(error){log?.error({err:error},"Recipient status sync worker failed");}
+    finally{running=false;}
+  };
+  const timer=setInterval(tick,60000);timer.unref?.();void tick();return ()=>clearInterval(timer);
+}
