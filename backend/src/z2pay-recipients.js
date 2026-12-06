@@ -29,7 +29,7 @@ export async function registerZ2PayRecipientRoutes(app, pool) {
       return reply.code(503).send({ error: "Ambiente Z2PAY não configurado." });
 
     const participantResult = await pool.query(
-      `select p.id, p.display_name, p.email, p.tax_id, p.status, r.external_recipient_id
+      `select p.id, p.display_name, p.email, p.tax_id, p.status, p.metadata->>'personName' as person_name, r.external_recipient_id
          from public.zp_participants p
          left join public.zp_provider_recipients r
            on r.participant_id=p.id and r.provider_code='z2pay'
@@ -45,8 +45,11 @@ export async function registerZ2PayRecipientRoutes(app, pool) {
       return reply.code(400).send({ error: "CPF/CNPJ do participante inválido." });
 
     const document = participant.tax_id.replace(/\D/g, "");
+    const personName = typeof participant.person_name === "string" ? participant.person_name.trim() : "";
+    if (document.length === 11 && !personName)
+      return reply.code(400).send({ error: "Para CPF, informe o nome civil completo do titular no cadastro do participante antes de criar o recebedor." });
     const providerBody = {
-      name: participant.display_name,
+      name: document.length === 11 ? personName : participant.display_name,
       email: participant.email,
       document,
       type: document.length === 11 ? "individual" : "company"
