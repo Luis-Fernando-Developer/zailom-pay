@@ -19,7 +19,7 @@ import { registerIntegrationRoutes } from "./integrations.js";
 import { registerAllocationRoutes } from "./allocation.js";
 import { registerZ2PayWebhookRoutes } from "./z2pay-webhooks.js";
 import { registerZ2PayRecipientRoutes } from "./z2pay-recipients.js";
-import { registerProductRecipientRoutes, startRecipientRetryWorker } from "./product-recipients.js";
+import { registerProductRecipientRoutes, startRecipientRetryWorker, startRecipientStatusSyncWorker } from "./product-recipients.js";
 
 const { Pool } = pg;
 const app = Fastify({
@@ -348,7 +348,8 @@ try {
   await registerZ2PayRecipientRoutes(app, pool);
   await registerProductRecipientRoutes(app, pool);
   const stopRecipientRetryWorker = startRecipientRetryWorker(pool, app.log);
-  app.addHook("onClose", async () => stopRecipientRetryWorker());
+  const stopRecipientStatusSyncWorker = startRecipientStatusSyncWorker(pool, app.log);
+  app.addHook("onClose", async () => { stopRecipientRetryWorker(); stopRecipientStatusSyncWorker(); });
 
   await app.listen({ port, host });
 } catch (error) {
