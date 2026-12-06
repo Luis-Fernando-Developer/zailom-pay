@@ -1,0 +1,144 @@
+import { getCurrentUser } from "./auth.js";
+import { authenticateProductApiKey } from "./integrations.js";
+import { z2payRequest } from "./providers/z2pay.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const clean = (v, max=180) => typeof v === "string" && v.trim() ? v.trim().slice(0,max) : null;
+const emailOk = v => typeof v === "string" && v.length <= 254 && /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v);
+const digits = v => typeof v === "string" ? v.replace(/\\D/g,"") : "";
+const mapStatus = value => {
+  const s=String(value??"").toLowerCase();
+  if(["approved","active","verified","completed"].includes(s))return "approved";
+  if(["rejected","refused","denied"].includes(s))return "rejected";
+  if(["action_required","pending_documents","needs_action","documents_required"].includes(s))return "action_required";
+  if(["under_review","in_review","processing","analysis"].includes(s))return "under_review";
+  if(["suspended","blocked"].includes(s))return "suspended";
+  if(["pending","created","waiting"].includes(s))return "pending";
+  return null;
+};
+async function requireAdmin(pool,request,reply){
+  const user=await getCurrentUser(pool,request);
+  if(!user){reply.code(401).send({error:"Autenticação necessária."});return null;}
+  if(!["superadmin","admin"].includes(user.role)){reply.code(403).send({error:"Permissão insuficiente."});return null;}
+  return user;
+}
+const safeError=e=>({code:e.code??"Z2PAY_REQUEST_FAILED",message:e.status?"Z2PAY respondeu HTTP "+e.status+".":"Não foi possível confirmar a operação na Z2PAY."});
+
+async function processRecipientOperation(pool,operationId,log){
+  const op=await pool.query("select id,idempotency_key,status from public.zp_provider_operations where id=$1 and operation_type='recipient.create'",[operationId]);
+  if(!op.rowCount||op.rows[0].status==="succeeded")return;
+  const pResult=await pool.query("select p.id,p.display_name,p.email,p.tax_id from public.zp_participants p where p.id=(select nullif(request_payload->>'participantId','')::uuid from public.zp_provider_operations where id=$1)",[operationId]);
+  if(!pResult.rowCount)throw new Error("Participante vinculado não encontrado.");
+  const p=pResult.rows[0],document=digits(p.tax_id);
+  if(!emailOk(p.email)||![11,14].includes(document.length))throw new Error("Participante precisa de e-mail e CPF/CNPJ válidos.");
+  try{
+    const response=await z2payRequest({method:"POST",path:"/recipients",idempotencyKey:op.rows[0].idempotency_key,
+      body:{name:p.display_name,email:p.email,document,type:document.length===11?"individual":"company"}});
+    const recipient=response.data?.data??response.data;
+    if(typeof recipient?.id!=="string"||!recipient.id.startsWith("rec_"))throw new Error("Resposta da Z2PAY sem ID de recebedor válido.");
+    await pool.query("insert into public.zp_provider_recipients(participant_id,provider_code,external_recipient_id,onboarding_status,kyc_status,last_synced_at) values($1,'z2pay',$2,'pending','pending',now()) on conflict(participant_id,provider_code) do update set external_recipient_id=excluded.external_recipient_id,onboarding_status='pending',kyc_status='pending',last_synced_at=now(),updated_at=now()",[p.id,recipient.id]);
+    await pool.query("update public.zp_participants set kyc_status='pending',updated_at=now() where id=$1",[p.id]);
+    await pool.query("update public.zp_provider_operations set status='succeeded',external_resource_id=$2,response_payload=$3::jsonb,error_code=null,error_message=null,next_attempt_at=null,completed_at=now(),updated_at=now() where id=$1",[operationId,recipient.id,JSON.stringify({id:recipient.id,status:recipient.status??null})]);
+  }catch(error){
+    const info=safeError(error),attempt=Number((await pool.query("select attempts from public.zp_provider_operations where id=$1",[operationId])).rows[0]?.attempts??1);
+    const delay=Math.min(60,Math.max(1,2**Math.min(attempt,6)));
+    await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,next_attempt_at=case when $5 then now()+($6::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,attempt<12,delay]);
+    log?.warn({operationId,code:info.code,status:error.status??null},"Recipient creation will be retried");
+    throw error;
+  }
+}
+
+export async function registerProductRecipientRoutes(app,pool){
+  app.post("/api/v1/recipients",async(request,reply)=>{
+    const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
+    if(!["booking","flow","orbit"].includes(product.code))return reply.code(403).send({error:"Produto não habilitado para cadastrar recebedores."});
+    if(product.environment!=="sandbox"||process.env.Z2PAY_ENVIRONMENT!=="sandbox")return reply.code(409).send({error:"Onboarding automático está liberado somente no Sandbox nesta etapa."});
+    const b=request.body??{},externalId=clean(b.externalOrganizationId,180);
+    const legalName=clean(b.legalName,180),tradeName=clean(b.tradeName,180);
+    const displayName=clean(b.displayName??tradeName??legalName,180),email=clean(b.email,254)?.toLowerCase();
+    const document=digits(b.taxId),externalUserId=clean(b.externalUserId??externalId,180);
+    if(!externalId||!displayName||!emailOk(email)||![11,14].includes(document.length))return reply.code(400).send({error:"Informe externalOrganizationId, nome, e-mail e CPF/CNPJ válidos."});
+    const client=await pool.connect();let participantId,operationId;
+    try{
+      await client.query("begin");
+      await client.query("select pg_advisory_xact_lock(hashtext($1))",[product.code+":"+externalId]);
+      const link=await client.query("select organization_id,participant_id from public.zp_product_organization_links where product_id=$1 and external_organization_id=$2 for update",[product.id,externalId]);
+      let organizationId;
+      if(link.rowCount){
+        organizationId=link.rows[0].organization_id;participantId=link.rows[0].participant_id;
+        await client.query("update public.zp_organizations set legal_name=coalesce($2,legal_name),trade_name=coalesce($3,trade_name),tax_id=$4,updated_at=now() where id=$1",[organizationId,legalName,tradeName,document]);
+        await client.query("update public.zp_participants set display_name=$2,email=$3,tax_id=$4,external_user_id=$5,updated_at=now() where id=$1",[participantId,displayName,email,document,externalUserId]);
+      }else{
+        const existing=await client.query("select id from public.zp_organizations where tax_id=$1 limit 1",[document]);
+        if(existing.rowCount)organizationId=existing.rows[0].id;
+        else{const org=await client.query("insert into public.zp_organizations(legal_name,trade_name,tax_id) values($1,$2,$3) returning id",[legalName??displayName,tradeName??displayName,document]);organizationId=org.rows[0].id;}
+        const part=await client.query("insert into public.zp_participants(organization_id,external_user_id,participant_type,display_name,email,tax_id) values($1,$2,'company',$3,$4,$5) returning id",[organizationId,externalUserId,displayName,email,document]);
+        participantId=part.rows[0].id;
+        await client.query("insert into public.zp_product_organization_links(product_id,external_organization_id,organization_id,participant_id) values($1,$2,$3,$4)",[product.id,externalId,organizationId,participantId]);
+      }
+      const idempotencyKey="recipient:create:"+product.code+":"+externalId;
+      const op=await client.query("insert into public.zp_provider_operations(provider_code,product_id,organization_id,operation_type,idempotency_key,status,request_payload,next_attempt_at) values('z2pay',$1,$2,'recipient.create',$3,'queued',$4::jsonb,now()) on conflict(provider_code,idempotency_key) do update set request_payload=case when zp_provider_operations.status in ('failed','unknown','queued') then excluded.request_payload else zp_provider_operations.request_payload end,next_attempt_at=case when zp_provider_operations.status in ('failed','unknown') then now() else zp_provider_operations.next_attempt_at end,updated_at=now() returning id,status,external_resource_id",[product.id,organizationId,idempotencyKey,JSON.stringify({participantId})]);
+      operationId=op.rows[0].id;await client.query("commit");
+    }catch(error){
+      await client.query("rollback");
+      if(error.code==="23505")return reply.code(409).send({error:"O CPF/CNPJ já está vinculado a outro cadastro. Verifique a empresa antes de tentar novamente."});
+      throw error;
+    }finally{client.release();}
+    let created=false;
+    try{
+      await pool.query("update public.zp_provider_operations set status='processing',attempts=attempts+1,last_attempt_at=now(),updated_at=now() where id=$1 and status<>'succeeded'",[operationId]);
+      await processRecipientOperation(pool,operationId,request.log);created=true;
+    }catch{}
+    const row=(await pool.query("select p.id as participant_id,l.organization_id,r.external_recipient_id,coalesce(r.onboarding_status,'pending') onboarding_status,coalesce(r.kyc_status,'pending') kyc_status,o.status registration_status,o.error_code from public.zp_product_organization_links l join public.zp_participants p on p.id=l.participant_id left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay' left join public.zp_provider_operations o on o.id=$3 where l.product_id=$1 and l.external_organization_id=$2",[product.id,externalId,operationId])).rows[0];
+    return reply.code(created?201:202).send({recipient:{participantId:row.participant_id,externalOrganizationId:externalId,externalRecipientId:row.external_recipient_id,onboardingStatus:row.onboarding_status,kycStatus:row.kyc_status,registrationStatus:row.registration_status},retryScheduled:!created,errorCode:row.error_code??null});
+  });
+
+  app.get("/api/v1/recipients/:participantId",async(request,reply)=>{
+    const product=await authenticateProductApiKey(pool,request,reply,"recipients:read");if(!product)return;
+    const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
+    const result=await pool.query("select p.id as participant_id,l.external_organization_id,r.external_recipient_id,coalesce(r.onboarding_status,'pending') onboarding_status,coalesce(r.kyc_status,'pending') kyc_status,r.last_synced_at,o.status registration_status,o.error_code from public.zp_product_organization_links l join public.zp_participants p on p.id=l.participant_id left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay' left join public.zp_provider_operations o on o.idempotency_key='recipient:create:'||$3||':'||l.external_organization_id where l.product_id=$1 and p.id=$2",[product.id,id,product.code]);
+    if(!result.rowCount)return reply.code(404).send({error:"Recebedor não encontrado para este produto."});
+    return {recipient:result.rows[0]};
+  });
+
+  app.post("/api/v1/recipients/:participantId/kyc-link",async(request,reply)=>{
+    const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
+    const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
+    const linked=await pool.query("select r.external_recipient_id from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
+    if(!linked.rowCount)return reply.code(409).send({error:"O recebedor ainda está aguardando cadastro na Z2PAY."});
+    try{
+      const response=await z2payRequest({method:"POST",path:"/recipients/"+encodeURIComponent(linked.rows[0].external_recipient_id)+"/kyc-link",idempotencyKey:"recipient:kyc-link:"+product.code+":"+id+":"+Date.now()});
+      const data=response.data?.data??response.data,url=data?.kycUrl,expiresAt=data?.expiresAt;
+      if(typeof url!=="string"||!url.startsWith("https://")||typeof expiresAt!=="string"||Number.isNaN(Date.parse(expiresAt)))throw new Error("Resposta da Z2PAY não contém link KYC válido.");
+      return {kycUrl:url,expiresAt,ephemeral:true};
+    }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_KYC_LINK_FAILED"});}
+  });
+
+  app.post("/api/v1/recipients/:participantId/sync",async(request,reply)=>{
+    const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
+    const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
+    const linked=await pool.query("select r.id,r.external_recipient_id from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
+    if(!linked.rowCount)return reply.code(409).send({error:"Recebedor ainda não vinculado à Z2PAY."});
+    try{
+      const response=await z2payRequest({method:"GET",path:"/recipients/"+encodeURIComponent(linked.rows[0].external_recipient_id)});
+      const data=response.data?.data??response.data,status=data?.status??data?.kycStatus??data?.kyc_status,mapped=mapStatus(status);
+      if(mapped){await pool.query("update public.zp_provider_recipients set onboarding_status=$2,kyc_status=$2,last_synced_at=now(),updated_at=now() where id=$1",[linked.rows[0].id,mapped]);await pool.query("update public.zp_participants set kyc_status=$2,updated_at=now() where id=$1",[id,mapped]);}
+      else await pool.query("update public.zp_provider_recipients set last_synced_at=now(),updated_at=now() where id=$1",[linked.rows[0].id]);
+      return {synced:true,providerStatus:status??null,mappedStatus:mapped};
+    }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_SYNC_FAILED"});}
+  });
+}
+
+export function startRecipientRetryWorker(pool,log){
+  let running=false;
+  const tick=async()=>{
+    if(running||process.env.Z2PAY_ENABLED!=="true"||process.env.Z2PAY_ENVIRONMENT!=="sandbox")return;
+    running=true;
+    try{
+      const picked=await pool.query("with candidates as (select id from public.zp_provider_operations where provider_code='z2pay' and operation_type='recipient.create' and status in ('queued','failed','unknown') and attempts<12 and coalesce(next_attempt_at,updated_at)<=now() order by coalesce(next_attempt_at,updated_at),created_at for update skip locked limit 5) update public.zp_provider_operations o set status='processing',attempts=o.attempts+1,last_attempt_at=now(),updated_at=now() from candidates c where o.id=c.id returning o.id");
+      for(const row of picked.rows){try{await processRecipientOperation(pool,row.id,log);}catch(error){log?.warn({operationId:row.id,code:error.code??"unknown"},"Recipient retry failed");}}
+    }catch(error){log?.error({err:error},"Recipient retry worker failed");}
+    finally{running=false;}
+  };
+  const timer=setInterval(tick,15000);timer.unref?.();void tick();return ()=>clearInterval(timer);
+}
