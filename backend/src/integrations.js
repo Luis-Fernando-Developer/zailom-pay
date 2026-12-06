@@ -84,7 +84,7 @@ export async function registerIntegrationRoutes(app, pool) {
       request.log.warn({ code: error.code, status: error.status }, "Z2PAY sandbox connection check failed");
       return reply.code(error.status === 401 ? 401 : 502).send({
         connected: false,
-        authenticated: error.status !== 401,
+        authenticated: error.status === 401 ? false : null,
         environment: "sandbox",
         providerHttpStatus: error.status ?? null,
         code: error.code ?? "Z2PAY_CONNECTION_FAILED",
