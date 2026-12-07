@@ -14,7 +14,21 @@ async function requireAdmin(pool,request,reply){
 }
 
 
+function hasSameOrigin(request){
+  const origin=request.headers.origin;
+  const host=request.headers.host;
+  if(!origin||!host)return false;
+  try{
+    const parsed=new URL(origin);
+    if(parsed.host.toLowerCase()!==String(host).toLowerCase())return false;
+    if(!["http:","https:"].includes(parsed.protocol))return false;
+    if(process.env.NODE_ENV==="production"&&parsed.protocol!=="https:")return false;
+    return true;
+  }catch{return false}
+}
+
 async function requireSuperAdmin(pool,request,reply){
+  if(!hasSameOrigin(request)){reply.code(403).send({error:"Origem da requisição não autorizada."});return null;}
   const user=await getCurrentUser(pool,request);
   if(!user){reply.code(401).send({error:"Autenticação necessária."});return null;}
   if(user.role!=="superadmin"){reply.code(403).send({error:"Somente o superadmin pode alterar regras de distribuição."});return null;}
