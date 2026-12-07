@@ -13,6 +13,14 @@ async function requireAdmin(pool,request,reply){
   return user;
 }
 
+
+async function requireSuperAdmin(pool,request,reply){
+  const user=await getCurrentUser(pool,request);
+  if(!user){reply.code(401).send({error:"Autenticação necessária."});return null;}
+  if(user.role!=="superadmin"){reply.code(403).send({error:"Somente o superadmin pode alterar regras de distribuição."});return null;}
+  return user;
+}
+
 function normalizeItems(items){
   if(!Array.isArray(items)||items.length<1||items.length>50)throw new Error("Informe de 1 a 50 participantes na distribuição.");
   const seen=new Set();
@@ -214,6 +222,8 @@ export async function registerAllocationRoutes(app,pool){
       const rule=await client.query("select id,status from public.zp_allocation_rules where id=$1 for update",[ruleId]);
       if(!rule.rowCount){await client.query("rollback");return reply.code(404).send({error:"Regra não encontrada."})}
       if(rule.rows[0].status!=="inactive"){await client.query("rollback");return reply.code(409).send({error:"A regra precisa estar desativada para ser excluída."})}
+      const snapshots=await client.query("select 1 from public.zp_allocation_snapshots where allocation_rule_id=$1 limit 1",[ruleId]);
+      if(snapshots.rowCount){await client.query("rollback");return reply.code(409).send({error:"Esta regra possui histórico financeiro e não pode ser excluída. Mantenha-a desativada para preservar a auditoria."})}
       await client.query("delete from public.zp_allocation_rule_items where rule_id=$1",[ruleId]);
       await client.query("delete from public.zp_allocation_rules where id=$1",[ruleId]);
       await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_deleted',$2::jsonb)",[user.id,JSON.stringify({ruleId})]);
@@ -275,12 +285,6 @@ export async function registerAllocationRoutes(app,pool){
     await client.query("insert into public.zp_allocation_rule_items(rule_id,participant_id,allocation_kind,allocation_value,chargeback_liable,position) select $1,participant_id,allocation_kind,allocation_value,chargeback_liable,position from public.zp_allocation_rule_items where rule_id=$2",[n.rows[0].id,id]);
     await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_version_created',$2::jsonb)",[user.id,JSON.stringify({sourceRuleId:id,newRuleId:n.rows[0].id,version:v,eventType:name})]);
     await client.query("commit");return reply.code(201).send({rule:n.rows[0]})}catch(e){await client.query("rollback");throw e}finally{client.release()}
-  });
-  app.delete("/api/v1/admin/allocation-rules/reset-all",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;const client=await pool.connect();try{await client.query("begin");
-    const s=await client.query("select count(*)::int as count from public.zp_allocation_snapshots where allocation_rule_id is not null");if(s.rows[0].count){await client.query("rollback");return reply.code(409).send({error:"Há regras vinculadas a snapshots financeiros imutáveis. Nenhuma regra foi apagada."})}
-    const c=await client.query("select count(*)::int as count from public.zp_allocation_rules");await client.query("delete from public.zp_allocation_rule_items");await client.query("delete from public.zp_allocation_rules");
-    await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rules_reset',$2::jsonb)",[user.id,JSON.stringify({deleted:c.rows[0].count})]);await client.query("commit");return {deleted:c.rows[0].count}}catch(e){await client.query("rollback");throw e}finally{client.release()}
   });
   app.post("/api/v1/admin/allocation-rules/:ruleId/simulate",async(request,reply)=>{
     if(!await requireAdmin(pool,request,reply))return;
