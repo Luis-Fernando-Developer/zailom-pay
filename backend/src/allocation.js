@@ -168,7 +168,7 @@ export async function registerAllocationRoutes(app,pool){
       await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_created',$2::jsonb)",
         [user.id,JSON.stringify({ruleId:created.rows[0].id,productCode,organizationId,eventType,version})]);
       await client.query("commit");
-      return reply.code(201).send({rule:{id:created.rows[0].id,version:created.rows[0].version,status:"draft"}});
+      return reply.code(201).send({rule:{id:created.rows[0].id,version:created.rows[0].version,status:"inactive"}});
     }catch(error){await client.query("rollback");throw error}
     finally{client.release()}
   });
