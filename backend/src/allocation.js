@@ -134,7 +134,7 @@ export async function registerAllocationRoutes(app,pool){
   });
 
   app.post("/api/v1/admin/allocation-rules",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const body=request.body??{};
     const productCode=body.productCode;
     const organizationId=body.organizationId??null;
@@ -182,7 +182,7 @@ export async function registerAllocationRoutes(app,pool){
   });
 
   app.put("/api/v1/admin/allocation-rules/:ruleId",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const {ruleId}=request.params;if(!UUID_RE.test(ruleId))return reply.code(400).send({error:"Regra inválida."});
     const body=request.body??{}, eventType=typeof body.eventType==="string"?body.eventType.trim():"";
     const productCode=body.productCode, organizationId=body.organizationId??null, residualId=body.residualParticipantId??null;
@@ -214,7 +214,7 @@ export async function registerAllocationRoutes(app,pool){
   });
 
   app.delete("/api/v1/admin/allocation-rules/:ruleId",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const {ruleId}=request.params;if(!UUID_RE.test(ruleId))return reply.code(400).send({error:"Regra inválida."});
     const client=await pool.connect();
     try{
@@ -232,7 +232,7 @@ export async function registerAllocationRoutes(app,pool){
   });
 
   app.post("/api/v1/admin/allocation-rules/:ruleId/activate",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const {ruleId}=request.params;
     if(!UUID_RE.test(ruleId))return reply.code(400).send({error:"Regra inválida."});
     const client=await pool.connect();
@@ -267,14 +267,14 @@ export async function registerAllocationRoutes(app,pool){
 
 
   app.post("/api/v1/admin/allocation-rules/:ruleId/deactivate",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const id=request.params.ruleId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Regra inválida."});
     const r=await pool.query("update public.zp_allocation_rules set status='inactive',valid_until=now(),updated_at=now() where id=$1 and status='active' returning id",[id]);
     if(!r.rowCount)return reply.code(409).send({error:"A regra não existe ou já está desativada."});
     await pool.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_deactivated',$2::jsonb)",[user.id,JSON.stringify({ruleId:id})]);return {deactivated:true,ruleId:id};
   });
   app.post("/api/v1/admin/allocation-rules/:ruleId/new-version",async(request,reply)=>{
-    const user=await requireAdmin(pool,request,reply);if(!user)return;
+    const user=await requireSuperAdmin(pool,request,reply);if(!user)return;
     const id=request.params.ruleId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Regra inválida."});
     const client=await pool.connect();try{await client.query("begin");
     const q=await client.query("select * from public.zp_allocation_rules where id=$1 for update",[id]);if(!q.rowCount){await client.query("rollback");return reply.code(404).send({error:"Regra não encontrada."})}
