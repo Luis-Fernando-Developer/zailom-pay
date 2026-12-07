@@ -140,7 +140,6 @@ export async function registerAllocationRoutes(app,pool){
     if(residualId!==null&&!UUID_RE.test(residualId))return reply.code(400).send({error:"Participante residual inválido."});
     if(!feeModes.has(feeMode)||!chargebackModes.has(chargebackMode))return reply.code(400).send({error:"Política de taxa ou chargeback inválida."});
     let items;try{items=normalizeItems(body.items)}catch(e){return reply.code(400).send({error:e.message})}
-    if(residualId&&items.some(item=>item.participantId===residualId))return reply.code(400).send({error:"O participante residual não pode estar repetido nos itens."});
     const client=await pool.connect();
     try{
       await client.query("begin");
