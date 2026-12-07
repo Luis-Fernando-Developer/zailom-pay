@@ -214,7 +214,7 @@ export async function registerAllocationRoutes(app,pool){
     try{
       const allocations=calculateAllocation(ruleResult.rows[0],itemResult.rows,gross);
       const feeMinor=String(request.body?.platformFeeMinor??"0");
-      if(!/^\\d{1,18}$/.test(feeMinor)||BigInt(feeMinor)>BigInt(gross))return reply.code(400).send({error:"Taxa da plataforma inválida ou maior que o valor bruto."});
+      if(!/^\d{1,18}$/.test(feeMinor)||BigInt(feeMinor)>BigInt(gross))return reply.code(400).send({error:"Taxa da plataforma inválida ou maior que o valor bruto."});
       const fee=BigInt(feeMinor);
       const feeShares=new Map();
       if(ruleResult.rows[0].fee_allocation_mode==="proportional"&&fee>0n){
