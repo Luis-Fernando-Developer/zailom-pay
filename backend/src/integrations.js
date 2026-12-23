@@ -23,11 +23,15 @@ function sha256(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-export async function authenticateProductApiKey(pool, request, reply, requiredScope) {
+export async function authenticateProductApiKey(pool, request, reply, requiredScope, errorShape = "legacy") {
+  // errorShape "contract": { error: { code, message } } (contrato Booking).
+  const fail = (status, code, message, extra = {}) => errorShape === "contract"
+    ? reply.code(status).send({ error: { code, message } })
+    : reply.code(status).send({ error: message, ...extra });
   const header = request.headers.authorization ?? "";
   const match = /^Bearer (zpk_(?:test|live)_[A-Za-z0-9_-]{32,})$/.exec(header);
   if (!match) {
-    reply.code(401).send({error:"Credencial de integração ausente ou inválida."});
+    fail(401, "unauthorized", "Credencial de integração ausente ou inválida.");
     return null;
   }
   const keyHash = sha256(match[1]);
@@ -41,12 +45,12 @@ export async function authenticateProductApiKey(pool, request, reply, requiredSc
      limit 1
   `, [keyHash]);
   if (!result.rowCount) {
-    reply.code(401).send({error:"Credencial de integração inválida, revogada ou expirada."});
+    fail(401, "unauthorized", "Credencial de integração inválida, revogada ou expirada.");
     return null;
   }
   const key = result.rows[0];
   if (requiredScope && !key.scopes.includes(requiredScope)) {
-    reply.code(403).send({error:"A credencial não possui a permissão necessária.",requiredScope});
+    fail(403, "forbidden", "A credencial não possui a permissão necessária.", { requiredScope });
     return null;
   }
   request.zailomProduct = {
