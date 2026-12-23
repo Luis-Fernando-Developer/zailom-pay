@@ -17,10 +17,11 @@ import { registerFeeRoutes } from "./fees.js";
 import { registerFeeManagementRoutes } from "./fee-management.js";
 import { registerIntegrationRoutes } from "./integrations.js";
 import { registerAllocationRoutes } from "./allocation.js";
-import { registerZ2PayWebhookRoutes } from "./z2pay-webhooks.js";
+import { registerZ2PayWebhookRoutes, startZ2PayEventWorker } from "./z2pay-webhooks.js";
 import { registerZ2PayRecipientRoutes } from "./z2pay-recipients.js";
 import { registerProductRecipientRoutes, startRecipientRetryWorker, startRecipientStatusSyncWorker } from "./product-recipients.js";
 import { registerChargeRoutes, startChargeWebhookWorker } from "./charges.js";
+import { registerRecipientBalanceRoutes } from "./recipients-balance.js";
 
 const { Pool } = pg;
 const app = Fastify({
@@ -46,7 +47,7 @@ const pool = new Pool({
 
 async function runMigrations() {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane", "009_allocation_engine", "010_ledger_reversals", "011_payment_lifecycle", "012_product_recipient_onboarding", "013_individual_participant_type", "014_allocation_rule_lifecycle", "015_booking_charges"];
+  const migrations = ["001_financial_foundation", "002_authentication", "003_immutable_ledger_transactions", "004_seed_default_chart_of_accounts", "005_platform_wallet", "006_fee_rules", "007_hierarchical_fee_management", "008_integration_control_plane", "009_allocation_engine", "010_ledger_reversals", "011_payment_lifecycle", "012_product_recipient_onboarding", "013_individual_participant_type", "014_allocation_rule_lifecycle", "015_booking_charges", "016_z2pay_recipients_balance_withdrawals"];
   const client = await pool.connect();
 
   try {
@@ -354,10 +355,12 @@ try {
   await registerZ2PayRecipientRoutes(app, pool);
   await registerProductRecipientRoutes(app, pool);
   await registerChargeRoutes(app, pool);
+  await registerRecipientBalanceRoutes(app, pool);
   const stopRecipientRetryWorker = startRecipientRetryWorker(pool, app.log);
   const stopRecipientStatusSyncWorker = startRecipientStatusSyncWorker(pool, app.log);
   const stopChargeWebhookWorker = startChargeWebhookWorker(pool, app.log);
-  app.addHook("onClose", async () => { stopRecipientRetryWorker(); stopRecipientStatusSyncWorker(); stopChargeWebhookWorker(); });
+  const stopZ2PayEventWorker = startZ2PayEventWorker(pool, app.log);
+  app.addHook("onClose", async () => { stopRecipientRetryWorker(); stopRecipientStatusSyncWorker(); stopChargeWebhookWorker(); stopZ2PayEventWorker(); });
 
   await app.listen({ port, host });
 } catch (error) {

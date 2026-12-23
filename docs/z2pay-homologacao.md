@@ -1,0 +1,141 @@
+# Z2PAY — ligação real e homologação no sandbox
+
+Modelo confirmado: o cliente paga a cobrança na conta Z2PAY da
+plataforma; a divisão (split) vai para recebedores com KYC aprovado
+(empresa/autônomo) e para o titular da conta (owner, taxa Zailom);
+o saldo de cada recebedor sai por saque para a conta bancária
+validada dele, com a chave PIX do mesmo titular conferida no pedido.
+Sem KYC aprovado (`status: "active"` na Z2PAY) ninguém é destino de
+split nem saca. **Nunca primeiro teste com dinheiro real**: homologar
+tudo no sandbox antes de qualquer variável de produção.
+
+Fonte: documentação oficial pública em `docs.z2pay.com` (recebedores,
+splits, transações, webhooks, saques, carteiras, contrato do
+recebedor). Valores sempre em centavos inteiros.
+
+## Endpoints Z2PAY usados
+
+| Uso | Endpoint |
+| --- | --- |
+| Criar/vincular recebedor | `POST /recipients` (mínimo: nome, e-mail, documento, tipo; `pixKeyType`/`pixKey` e `phone` opcionais) |
+| Consultar recebedor/KYC/contrato | `GET /recipients/:id` |
+| Titular da conta (owner) | `GET /recipients/owner` |
+| Link KYC efêmero | `POST /recipients/:id/kyc-link` (não persistir) |
+| Atualizar chave PIX | `PATCH /recipients/:id` |
+| Criar cobrança com split | `POST /transactions` (`payments[].split` inline, `fixed` em centavos, um `liable`, `processingFee`, owner sempre) |
+| Consultar transação (polling) | `GET /transactions/:id` |
+| Estornar | `POST /transactions/:id/refund` `{reason}` |
+| Saldo da carteira | `GET /wallets/owner/:ownerId/balance` (`withdrawableBalance`) |
+| Solicitar saque | `POST /withdrawals` `{recipientId, amount, currency:"BRL"}` |
+| Cancelar saque | `POST /withdrawals/:id/cancel` |
+| Webhook de entrada | `POST /api/v1/webhooks/z2pay` no Pay (envelope `whd_`, `X-Webhook-Signature` HMAC do corpo cru) |
+
+Eventos mapeados: `transaction.paid/refunded/chargeback/canceled/
+refused/failed`, `payment.paid/refunded/chargeback`,
+`refund.refunded`, `chargeback.lost`, `recipient.approved/refused/
+pendency_updated/updated/contract_requested/contract_signed`,
+`withdrawal.requested/paid/rejected/failed`.
+
+Limites conhecidos (documentados, sem inventar endpoint):
+
+- **Saque não é para chave PIX avulsa**: a Z2PAY saca para a conta
+  bancária validada do recebedor (titularidade confirmada). O Pay
+  confere a chave PIX cadastrada do mesmo titular no pedido; o
+  destino final é a conta validada. Contrato pendente
+  (`contract.signatureRequired`) trava o saque com `409`.
+- **Cartão exige token** (`creditCard.token` do Tokenizer), que o
+  contrato do Booking não envia: no provider `z2pay`, cartão recusa
+  com `422 method_not_supported_by_provider`. PIX e boleto vão por
+  `POST /transactions`. Checkout hospedado da Z2PAY usa split
+  percentual (soma 100), que perde centavos da divisão fixa — não
+  foi usado.
+- **Taxa da Z2PAY** é descontada das fatias com `processingFee`
+  (todas, proporcionalmente): o líquido de cada recebedor é a fatia
+  menos a parte da taxa. `liable` (chargeback) é a empresa, senão o
+  autônomo, senão o titular.
+- **Taxa Zailom zero**: o owner entra no split com 1 centavo tirado
+  da maior fatia (ajuste registrado em
+  `metadata.provider_split_adjustment_minor` da cobrança), porque o
+  titular é obrigatório em toda opção com split.
+- **Liquidação**: saldo interno (divisões pagas − saques) pode estar
+  à frente do `withdrawableBalance` da Z2PAY; o saque respeita os
+  dois tetos.
+
+## Variáveis (só nomes)
+
+Sandbox (homologação):
+
+- `ZAILOM_PAY_CHARGE_PROVIDER=z2pay`
+- `Z2PAY_ENABLED=true`
+- `Z2PAY_ENVIRONMENT=sandbox`
+- `Z2PAY_API_BASE_URL=https://api.sandbox.z2pay.com/v1`
+- `Z2PAY_API_KEY` (chave de sandbox da conta Z2PAY)
+- `Z2PAY_WEBHOOK_SECRET` (segredo do webhook cadastrado na Z2PAY
+  apontando para `https://api-pay.zailom.com/api/v1/webhooks/z2pay`,
+  eventos `transaction.*`, `recipient.*`, `withdrawal.*`,
+  `refund.*`, `chargeback.*`)
+- `BOOKING_WEBHOOK_URL`, `ZAILOM_PAY_WEBHOOK_SECRET` (saída p/ Booking)
+
+Produção (só depois da homologação): `Z2PAY_ENVIRONMENT=production`,
+`Z2PAY_API_BASE_URL=https://api.z2pay.com/v1`, chave live em
+`Z2PAY_API_KEY`, webhook de produção com segredo próprio e chave de
+produto `zpk_live_...` do Booking. O código recusa qualquer mistura
+de ambientes (chave test com base de produção etc.).
+
+Escopos da chave de produto do Booking: `payments:write`,
+`payments:read`, `recipients:write`, `recipients:read`,
+`payouts:write`, `payouts:read`.
+
+## Roteiro sandbox exato
+
+1. Redeploy da stack do Pay; conferir `GET /health` (migration
+   `016_z2pay_recipients_balance_withdrawals` aplica no start).
+2. Variáveis de sandbox acima na stack; redeploy.
+3. Painel do Pay → Integrações → chave do produto **booking**,
+   ambiente **sandbox**, escopos acima. Configurar no Booking
+   (`ZAILOM_PAY_API_URL`, `ZAILOM_PAY_API_KEY`,
+   `ZAILOM_PAY_WEBHOOK_SECRET`).
+4. Cadastrar webhook na Z2PAY sandbox para
+   `https://api-pay.zailom.com/api/v1/webhooks/z2pay` com o segredo
+   de `Z2PAY_WEBHOOK_SECRET` e os eventos listados.
+5. Criar recebedor da empresa de teste:
+   `POST /api/v1/recipients` com `externalOrganizationId`, nome,
+   e-mail, CPF/CNPJ, `personName` se CPF, `pixKey`/`pixKeyType` do
+   titular. Guardar o `participantId` retornado.
+6. Gerar link KYC (`POST /api/v1/recipients/:participantId/kyc-link`),
+   concluir o cadastro no formulário (documentos de teste do sandbox
+   disparam aprovação/recusa determinística) e aguardar
+   `recipient.approved` ou sincronizar
+   (`POST /api/v1/recipients/:participantId/sync`) até
+   `provider_status: "active"`. Repetir para o autônomo, se houver.
+   Conferir também o owner da conta `active`
+   (`GET /recipients/owner` na Z2PAY) e contrato assinado se
+   `contract_signature_required` vier `true` (link em
+   `GET /recipients/:id` → `contract.signUrl`).
+7. Criar cobrança PIX pelo Booking (ou `POST /v1/charges`) com
+   `company_account_id`/`autonomous_account_id` = `participantId`
+   (ou `rec_...`) de cada recebedor e a divisão fechando o total.
+   Esperado: `201` com `pix_payload` real de sandbox; repetir com a
+   mesma `Idempotency-Key` devolve a mesma cobrança.
+   - Teste negativo: recebedor ainda `pending` → `422
+     recipient_kyc_not_approved`, nenhuma cobrança criada.
+8. Pagar o PIX de sandbox. Esperado: webhook `transaction.paid` →
+   cobrança `paid`, fatias da divisão `paid`, webhook
+   `charge.paid` entregue ao Booking.
+9. Conferir saldo: `GET /api/v1/recipients/:participantId/balance`
+   (interno + `provider_balance.withdrawable`).
+10. Pedir saque: `POST /api/v1/recipients/:participantId/withdrawals`
+    com `Idempotency-Key`, `{amount, pix_key}` da chave cadastrada.
+    Esperado: `201` `requested` (ou `paid`), taxa/líquido da Z2PAY;
+    webhook `withdrawal.paid` fecha o status. Repetir a mesma chave
+    devolve o mesmo saque.
+    - Negativos: valor acima do saldo → `422 insufficient_balance`;
+      chave de outro titular → `422 pix_key_mismatch`; sem KYC →
+      `422 recipient_kyc_not_approved`.
+11. Estornar a cobrança (`POST /v1/charges/:id/refund`). Esperado:
+    divisão `reversed`, saldo cai (pode negativar se já sacou),
+    webhook `charge.refunded` ao Booking. Estorno pendente (boleto)
+    responde `refund_pending: true` e fecha pelo webhook.
+12. Só com tudo acima verde no sandbox, repetir a configuração em
+    produção (variáveis de produção) — primeiro valor real pequeno,
+    com recebedores reais aprovados e contrato assinado.

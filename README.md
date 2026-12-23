@@ -71,8 +71,8 @@ O arquivo .env.example documenta as variáveis. Em Portainer, cadastre os valore
 - [x] Transporte seguro Z2PAY com API key no backend e ambiente configurável (sem endpoints financeiros ativados até validar contratos).
 - [x] Gestão de credenciais máquina-a-máquina isoladas por produto (Booking, Flow e Orbit).
 - [x] Adaptador Z2PAY para cadastro automático de recebedores, geração de link KYC, consulta de status e retentativas idempotentes no Sandbox.
-- [ ] Cobranças Pix/cartão, saques, antecipações e processamento financeiro automatizado de webhooks após homologação dos contratos no Sandbox.
-- [x] Contrato de cobranças do Booking (`POST/GET /v1/charges`, divisão com repasse na chave PIX, estorno com reversão, webhook assinado com outbox) em modo sandbox determinístico; gateway real (Z2PAY) ainda não ligado — ver `docs/booking-contrato.md`.
+- [x] Cobranças Pix/boleto com split, saldo/saque por recebedor e processamento automatizado de webhooks Z2PAY (homologar no Sandbox antes de produção — `docs/z2pay-homologacao.md`). Cartão aguarda token do Tokenizer no contrato; antecipações fora do escopo.
+- [x] Contrato de cobranças do Booking (`POST/GET /v1/charges`, divisão com repasse na chave PIX, estorno com reversão, webhook assinado com outbox) em modo sandbox determinístico; gateway real Z2PAY ligado atrás de `ZAILOM_PAY_CHARGE_PROVIDER=z2pay` — ver `docs/booking-contrato.md` e `docs/z2pay-homologacao.md`.
 - [ ] Integração com Flow e Orbit usando chaves próprias por produto.
 
 O painel já consulta indicadores reais do banco. A API do ledger permite registrar lançamentos contábeis internos balanceados, com idempotência e histórico imutável. Isso não inicia pagamentos, não cria saldo sacável e não movimenta dinheiro. A integração com provedores, liquidação, distribuição e saques permanece desativada até que os fluxos contratuais e técnicos sejam definidos.
@@ -184,8 +184,10 @@ As migrações `010_ledger_reversals` e `011_payment_lifecycle` são aplicadas a
 Booking: idempotência por `Idempotency-Key`, divisão empresa/autônomo/taxa
 somando o total, bloqueio sem chave PIX de recebimento, estorno com
 reversão da divisão e webhook assinado (`x-zailom-pay-signature`) com
-outbox e retentativas. Hoje roda em **sandbox determinístico**
+outbox e retentativas. Padrão **sandbox determinístico**
 (`ZAILOM_PAY_CHARGE_PROVIDER=sandbox`, só chave `zpk_test_...`, sem
-dinheiro real); o ponto exato de ligação do gateway real, os segredos dos
-dois lados e o roteiro de teste estão em `docs/booking-contrato.md`.
+dinheiro real); com `z2pay`, a cobrança vai para a Z2PAY com split entre
+recebedores KYC aprovados, saldo/saque por recebedor e webhook de
+entrada mapeado. Segredos dos dois lados em `docs/booking-contrato.md`;
+homologação sandbox em `docs/z2pay-homologacao.md`.
 Testes puros: `cd backend && npm test`.

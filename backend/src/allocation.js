@@ -269,7 +269,8 @@ export async function registerAllocationRoutes(app,pool){
       if(!recipients.rowCount){await client.query("rollback");return reply.code(409).send({error:"A regra precisa ter pelo menos um recebedor."})}
       const notReady=recipients.rows.filter(r=>!r.external_recipient_id||r.onboarding_status!=="approved"||r.kyc_status!=="approved");
       if(notReady.length){await client.query("rollback");return reply.code(409).send({error:"Todos os participantes precisam estar vinculados e aprovados na Z2PAY antes de ativar a regra.",participants:notReady.map(r=>({id:r.participant_id,name:r.display_name,onboardingStatus:r.onboarding_status??"not_started",kycStatus:r.kyc_status??"not_started"}))})}
-      const active=await client.query("select id from public.zp_allocation_rules where product_id=$1 and organization_id is not distinct from $2::uuid and regexp_replace(event_type,'-v[0-9]+
+      const active=await client.query("select id from public.zp_allocation_rules where product_id=$1 and organization_id is not distinct from $2::uuid and regexp_replace(event_type,'-v[0-9]+$','')=regexp_replace($3,'-v[0-9]+$','') and status='active' and id<>$4",[rule.rows[0].product_id,rule.rows[0].organization_id,rule.rows[0].event_type,ruleId]);
+      if(active.rowCount){await client.query("rollback");return reply.code(409).send({error:"Já existe uma regra ativa para este produto e operação. Desative a atual antes de ativar outra versão."})}
       await client.query("update public.zp_allocation_rules set status='active',valid_from=now(),valid_until=null,updated_at=now() where id=$1",[ruleId]);
       await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_activated',$2::jsonb)",
         [user.id,JSON.stringify({ruleId,version:rule.rows[0].version,productCode:rule.rows[0].product_code})]);
@@ -300,111 +301,6 @@ export async function registerAllocationRoutes(app,pool){
     await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_version_created',$2::jsonb)",[user.id,JSON.stringify({sourceRuleId:id,newRuleId:n.rows[0].id,version:v,eventType:name})]);
     await client.query("commit");return reply.code(201).send({rule:n.rows[0]})}catch(e){await client.query("rollback");throw e}finally{client.release()}
   });
-  app.post("/api/v1/admin/allocation-rules/:ruleId/simulate",async(request,reply)=>{
-    if(!await requireAdmin(pool,request,reply))return;
-    const {ruleId}=request.params;
-    const gross=String(request.body?.amountMinor??"");
-    if(!UUID_RE.test(ruleId)||!/^\d{1,18}$/.test(gross)||BigInt(gross)<=0n)return reply.code(400).send({error:"Regra ou valor bruto inválido."});
-    const ruleResult=await pool.query("select * from public.zp_allocation_rules where id=$1",[ruleId]);
-    if(!ruleResult.rowCount)return reply.code(404).send({error:"Regra não encontrada."});
-    const itemResult=await pool.query("select participant_id,allocation_kind,allocation_value::text,chargeback_liable,position from public.zp_allocation_rule_items where rule_id=$1 order by position",[ruleId]);
-    try{
-      const allocations=calculateAllocation(ruleResult.rows[0],itemResult.rows,gross);
-      const feeMinor=String(request.body?.platformFeeMinor??"0");
-      if(!/^\d{1,18}$/.test(feeMinor)||BigInt(feeMinor)>BigInt(gross))return reply.code(400).send({error:"Taxa da plataforma inválida ou maior que o valor bruto."});
-      const fee=BigInt(feeMinor);
-      const feeShares=new Map();
-      if(ruleResult.rows[0].fee_allocation_mode==="proportional"&&fee>0n){
-        let assigned=0n;
-        const fractions=allocations.map((item,index)=>{
-          const numerator=fee*BigInt(item.amountMinor);
-          const base=numerator/BigInt(gross);
-          const remainder=numerator%BigInt(gross);
-          feeShares.set(item.participantId,base);assigned+=base;
-          return {participantId:item.participantId,remainder,index};
-        });
-        fractions.sort((x,y)=>x.remainder===y.remainder?x.index-y.index:(x.remainder>y.remainder?-1:1));
-        for(let i=0;assigned<fee&&i<fractions.length;i++,assigned++)
-          feeShares.set(fractions[i].participantId,(feeShares.get(fractions[i].participantId)??0n)+1n);
-      }else{
-        for(const item of allocations)feeShares.set(item.participantId,0n);
-      }
-      const finalAllocations=allocations.map(item=>{
-        const grossShare=BigInt(item.amountMinor),feeShare=feeShares.get(item.participantId)??0n;
-        return {...item,grossAmountMinor:grossShare.toString(),feeShareMinor:feeShare.toString(),amountMinor:(grossShare-feeShare).toString()};
-      });
-      const netTotal=finalAllocations.reduce((sum,item)=>sum+BigInt(item.amountMinor),0n);
-      return {ruleId,version:ruleResult.rows[0].version,grossMinor:gross,currency:ruleResult.rows[0].currency,
-        platformFeeMinor:fee.toString(),feeAllocationMode:ruleResult.rows[0].fee_allocation_mode,
-        feeChargedTo:ruleResult.rows[0].fee_allocation_mode==="platform"?"zailom":"recipients",
-        netMinor:netTotal.toString(),chargebackLiabilityMode:ruleResult.rows[0].chargeback_liability_mode,
-        allocations:finalAllocations,balanced:netTotal===(ruleResult.rows[0].fee_allocation_mode==="platform"?BigInt(gross):(BigInt(gross)-fee))};
-    }catch(e){return reply.code(422).send({error:e.message})}
-  });
-}
-,'')=regexp_replace($3,'-v[0-9]+
-      await client.query("update public.zp_allocation_rules set status='active',valid_from=now(),valid_until=null,updated_at=now() where id=$1",[ruleId]);
-      await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_activated',$2::jsonb)",
-        [user.id,JSON.stringify({ruleId,version:rule.rows[0].version,productCode:rule.rows[0].product_code})]);
-      await client.query("commit");
-      return {activated:true,ruleId,version:rule.rows[0].version};
-    }catch(error){await client.query("rollback");if(error.code==="23505")return reply.code(409).send({error:"Já existe uma regra ativa para este produto e operação."});throw error}
-    finally{client.release()}
-  });
-
-  app.post("/api/v1/admin/allocation-rules/:ruleId/simulate",async(request,reply)=>{
-    if(!await requireAdmin(pool,request,reply))return;
-    const {ruleId}=request.params;
-    const gross=String(request.body?.amountMinor??"");
-    if(!UUID_RE.test(ruleId)||!/^\d{1,18}$/.test(gross)||BigInt(gross)<=0n)return reply.code(400).send({error:"Regra ou valor bruto inválido."});
-    const ruleResult=await pool.query("select * from public.zp_allocation_rules where id=$1",[ruleId]);
-    if(!ruleResult.rowCount)return reply.code(404).send({error:"Regra não encontrada."});
-    const itemResult=await pool.query("select participant_id,allocation_kind,allocation_value::text,chargeback_liable,position from public.zp_allocation_rule_items where rule_id=$1 order by position",[ruleId]);
-    try{
-      const allocations=calculateAllocation(ruleResult.rows[0],itemResult.rows,gross);
-      const feeMinor=String(request.body?.platformFeeMinor??"0");
-      if(!/^\d{1,18}$/.test(feeMinor)||BigInt(feeMinor)>BigInt(gross))return reply.code(400).send({error:"Taxa da plataforma inválida ou maior que o valor bruto."});
-      const fee=BigInt(feeMinor);
-      const feeShares=new Map();
-      if(ruleResult.rows[0].fee_allocation_mode==="proportional"&&fee>0n){
-        let assigned=0n;
-        const fractions=allocations.map((item,index)=>{
-          const numerator=fee*BigInt(item.amountMinor);
-          const base=numerator/BigInt(gross);
-          const remainder=numerator%BigInt(gross);
-          feeShares.set(item.participantId,base);assigned+=base;
-          return {participantId:item.participantId,remainder,index};
-        });
-        fractions.sort((x,y)=>x.remainder===y.remainder?x.index-y.index:(x.remainder>y.remainder?-1:1));
-        for(let i=0;assigned<fee&&i<fractions.length;i++,assigned++)
-          feeShares.set(fractions[i].participantId,(feeShares.get(fractions[i].participantId)??0n)+1n);
-      }else{
-        for(const item of allocations)feeShares.set(item.participantId,0n);
-      }
-      const finalAllocations=allocations.map(item=>{
-        const grossShare=BigInt(item.amountMinor),feeShare=feeShares.get(item.participantId)??0n;
-        return {...item,grossAmountMinor:grossShare.toString(),feeShareMinor:feeShare.toString(),amountMinor:(grossShare-feeShare).toString()};
-      });
-      const netTotal=finalAllocations.reduce((sum,item)=>sum+BigInt(item.amountMinor),0n);
-      return {ruleId,version:ruleResult.rows[0].version,grossMinor:gross,currency:ruleResult.rows[0].currency,
-        platformFeeMinor:fee.toString(),feeAllocationMode:ruleResult.rows[0].fee_allocation_mode,
-        feeChargedTo:ruleResult.rows[0].fee_allocation_mode==="platform"?"zailom":"recipients",
-        netMinor:netTotal.toString(),chargebackLiabilityMode:ruleResult.rows[0].chargeback_liability_mode,
-        allocations:finalAllocations,balanced:netTotal===(ruleResult.rows[0].fee_allocation_mode==="platform"?BigInt(gross):(BigInt(gross)-fee))};
-    }catch(e){return reply.code(422).send({error:e.message})}
-  });
-}
-,'') and status='active' and id<>$4 for update",[rule.rows[0].product_id,rule.rows[0].organization_id,rule.rows[0].event_type,ruleId]);
-      if(active.rowCount){await client.query("rollback");return reply.code(409).send({error:"Já existe uma versão ativa desta operação. Desative-a antes de ativar a nova versão."})}
-      await client.query("update public.zp_allocation_rules set status='active',valid_from=now(),valid_until=null,updated_at=now() where id=$1",[ruleId]);
-      await client.query("insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'allocation_rule_activated',$2::jsonb)",
-        [user.id,JSON.stringify({ruleId,version:rule.rows[0].version,productCode:rule.rows[0].product_code})]);
-      await client.query("commit");
-      return {activated:true,ruleId,version:rule.rows[0].version};
-    }catch(error){await client.query("rollback");if(error.code==="23505")return reply.code(409).send({error:"Já existe uma regra ativa para este produto e operação."});throw error}
-    finally{client.release()}
-  });
-
   app.post("/api/v1/admin/allocation-rules/:ruleId/simulate",async(request,reply)=>{
     if(!await requireAdmin(pool,request,reply))return;
     const {ruleId}=request.params;

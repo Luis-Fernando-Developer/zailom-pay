@@ -2,7 +2,8 @@
 
 Lado do Pay do contrato descrito no Booking em `docs/zailom-pay-contrato.md`
 (decisão de Luis em 2026-12-16: pagamentos dos clientes pelo Zailom Pay,
-repasse direto na chave PIX de empresa/autônomo, assinatura das empresas
+split entre recebedores KYC aprovados com saldo e saque para a chave
+PIX/conta do mesmo titular, assinatura das empresas
 continua no Asaas — fora daqui).
 
 ## Rotas
@@ -38,13 +39,27 @@ com mensagem clara para o cliente final.
   (`charge.refunded`). Repetir é idempotente.
 - `GET /api/v1/admin/charges` — visão do painel (sessão admin): cobrança,
   divisão por beneficiário e status de cada repasse.
+- Recebedores (chave de produto, escopos `recipients:write/read`):
+  `POST /api/v1/recipients` (cria/vincula; aceita `pixKey`/`pixKeyType`
+  e `phone`), `GET /api/v1/recipients/{participantId}` (KYC,
+  `provider_status`, contrato, chave cadastrada),
+  `POST /api/v1/recipients/{participantId}/kyc-link` (link efêmero,
+  nunca persistido), `POST /api/v1/recipients/{participantId}/sync`.
+  `company_account_id`/`autonomous_account_id` da cobrança são o
+  `participantId` (ou o `rec_...`) do recebedor.
+- Saldo/saque (escopos `recipients:read`, `payouts:write/read`):
+  `GET /api/v1/recipients/{participantId}/balance`,
+  `POST /api/v1/recipients/{participantId}/withdrawals`
+  (`Idempotency-Key` obrigatório; `{amount, pix_key, pix_key_type?}`),
+  `GET .../withdrawals`, `POST .../withdrawals/{id}/cancel`.
+  Travas: KYC aprovado, saldo (divisões pagas − saques) e chave PIX
+  do mesmo titular.
 
 A divisão é congelada na criação em `zp_charge_split_entries`
 (uma linha por beneficiário com parte > 0: `pending → paid → reversed`).
-Migração `015_booking_charges` (tabelas `zp_charges`,
-`zp_charge_split_entries`, `zp_charge_status_events`,
-`zp_webhook_deliveries`), aplicada automaticamente na inicialização da
-API, como as demais — basta o redeploy da stack.
+Migrações `015_booking_charges` e
+`016_z2pay_recipients_balance_withdrawals`, aplicadas automaticamente
+na inicialização da API — basta o redeploy da stack.
 
 ## Webhook para o Booking
 
@@ -60,7 +75,7 @@ transação da mudança de status; `200` = recebido, outro código/erro de
 rede = retry com backoff (worker a cada 30s, até 12 tentativas).
 Reenvio do mesmo `id` é seguro: o Booking deduplica.
 
-## Provedor: sandbox hoje, gateway real depois
+## Provedor: sandbox ou Z2PAY real
 
 Env `ZAILOM_PAY_CHARGE_PROVIDER`:
 
@@ -70,43 +85,34 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
   (`GET /v1/charges/{id}/checkout?token=...`, botão "Simular pagamento
   aprovado"). Também dá para simular por API:
   `POST /v1/charges/{id}/simulate {"status":"paid"|"refunded"|"cancelled"|"failed"}`
-  (chave de produto). No pagamento simulado os repasses da divisão viram
-  `paid` (simulado) e o webhook assinado é disparado de verdade.
-  **Trava**: sandbox só aceita chave de ambiente sandbox (`zpk_test_...`);
-  chave live (`zpk_live_...`) recebe `503 charge_provider_not_ready` —
-  pagamento fictício nunca é confirmado em produção.
-- `z2pay`: gateway real, **ainda não ligado**. Hoje recusa com
-  `503 charge_provider_not_ready` e nenhuma cobrança é criada.
+  (chave de produto). No pagamento simulado as fatias da divisão viram
+  `paid` (simulado), o saldo do recebedor credita e o webhook assinado é
+  disparado de verdade. Saque sandbox marca `paid` simulado. **Trava**:
+  sandbox só aceita chave de ambiente sandbox (`zpk_test_...`).
+- `z2pay`: gateway real conforme `docs.z2pay.com` — ver
+  `docs/z2pay-homologacao.md` (endpoints, limites e roteiro sandbox).
+  Cliente paga `POST /transactions` na conta Z2PAY da plataforma com
+  split inline em centavos entre recebedores `active` (KYC aprovado) e
+  o titular (owner); webhook da Z2PAY transiciona a cobrança, confirma
+  as fatias e dispara o webhook de saída; estorno via
+  `POST /transactions/:id/refund`; saque via `POST /withdrawals` para a
+  conta bancária validada do recebedor. Sandbox:
+  `Z2PAY_ENVIRONMENT=sandbox` + `https://api.sandbox.z2pay.com/v1`;
+  produção só com `Z2PAY_ENVIRONMENT=production` + provider `z2pay` +
+  `https://api.z2pay.com/v1`. Mistura de ambientes é recusada.
+  Cartão recusa (`422 method_not_supported_by_provider`): a Z2PAY exige
+  token do Tokenizer, que este contrato não envia.
 
-### Ligação do gateway real (ponto exato)
-
-Arquivo `backend/src/providers/charge-provider.js`, função
-`z2payProvider()`: implementar `createCharge`/`refundCharge` com
-`z2payRequest()` de `backend/src/providers/z2pay.js` (auth `x-api-key`
-já confirmada no Sandbox; `idempotencyKey = external_reference`),
-mapeando a resposta para `{providerChargeId, checkoutUrl, pixPayload,
-pixQrCode, bankSlipUrl}`. Antes de liberar (`assertUsable`), homologar
-no Sandbox da conta Z2PAY, com o contrato oficial em mãos — **não
-adivinhar endpoint/payload**:
-
-1. Criação de cobrança PIX/cartão/boleto com split entre recebedores
-   (empresa/autônomo já têm onboarding/KYC via `product-recipients.js`)
-   ou, se o modelo for repasse direto na chave PIX, a operação de
-   transferência PIX correspondente — confirmar qual dos dois o contrato
-   da Z2PAY permite para recebedor sem conta no gateway.
-2. Webhook do provedor (`POST /api/v1/webhooks/z2pay`, já com assinatura
-   e inbox): mapear evento → transição de `zp_charges` + confirmação dos
-   repasses (`zp_charge_split_entries` só vira `paid` com confirmação do
-   provedor) + webhook de saída para o Booking.
-3. Estorno/chargeback no provedor e reversão da divisão.
-4. Só então `ZAILOM_PAY_CHARGE_PROVIDER=z2pay` + `Z2PAY_ENABLED=true`
-   (sandbox primeiro; produção depois da homologação).
+A divisão é congelada na criação em `zp_charge_split_entries` (uma
+linha por beneficiário, ligada ao participante; `pending → paid →
+reversed`). Migrações `015_booking_charges` e
+`016_z2pay_recipients_balance_withdrawals`, aplicadas no start.
 
 ## Segredos a criar (só nomes; nenhum valor no Git)
 
 No Pay (variáveis da stack no Portainer):
 
-- `ZAILOM_PAY_CHARGE_PROVIDER=sandbox` (depois `z2pay`)
+- `ZAILOM_PAY_CHARGE_PROVIDER=sandbox` (depois `z2pay`, ver docs/z2pay-homologacao.md)
 - `BOOKING_WEBHOOK_URL=https://<projeto>.supabase.co/functions/v1/zailom-pay-webhook`
 - `ZAILOM_PAY_WEBHOOK_SECRET=<segredo forte gerado uma vez>`
 - (já existentes) `Z2PAY_ENABLED`, `Z2PAY_ENVIRONMENT`,
@@ -116,12 +122,12 @@ No Booking (secrets das Edge Functions):
 
 - `ZAILOM_PAY_API_URL=https://api-pay.zailom.com`
 - `ZAILOM_PAY_API_KEY=<chave zpk_test_... emitida em /panel/integracoes
-  para o produto booking, escopos payments:write+payments:read>`
+  para o produto booking, escopos payments:write+payments:read+recipients:write+recipients:read+payouts:write+payouts:read>`
 - `ZAILOM_PAY_WEBHOOK_SECRET=<o mesmo valor configurado no Pay>`
 
 ## Roteiro sandbox ponta a ponta (sem dinheiro real)
 
-1. Redeploy da stack do Pay (migração 015 aplica sozinha no start) e
+1. Redeploy da stack do Pay (migrações 015/016 aplicam no start) e
    conferir `GET /health`.
 2. Painel do Pay → Integrações → emitir chave do produto **booking**,
    ambiente **sandbox**, escopos `payments:write` + `payments:read`.

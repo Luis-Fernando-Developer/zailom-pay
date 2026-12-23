@@ -14,6 +14,7 @@ import {
   validateChargeInput,
 } from "./charges-core.js";
 import { getChargeProvider } from "./providers/charge-provider.js";
+import { syncRecipientFromProvider } from "./recipients-balance.js";
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha = (v) => createHash("sha256").update(v).digest("hex");
@@ -27,6 +28,7 @@ function sendError(reply, error) {
 
 const CHARGE_COLUMNS = `id, product_id, environment, external_reference, amount_minor::text,
   currency, method, status, description, provider_code, provider_charge_id,
+  provider_payment_id, provider_status,
   checkout_url, pix_qr_code, pix_payload, bank_slip_url, checkout_token_hash,
   request_hash, paid_at, refunded_at, created_at, updated_at`;
 
@@ -114,11 +116,12 @@ export function startChargeWebhookWorker(pool, log) {
 
 /**
  * Aplica uma transição de status + divisão + webhook numa transação.
- * Sandbox: pagamento marca os repasses como pagos (simulado) e o estorno
- * reverte todos. Provedor real: repasse só vira pago com confirmação do
- * provedor (ligação futura); aqui o status da cobrança já vem dele.
+ * Pagamento confirmado (sandbox simulado ou webhook/consulta Z2PAY)
+ * marca as fatias da divisão como pagas — é o crédito do saldo do
+ * recebedor; estorno/chargeback reverte todas. Reaplicar o mesmo
+ * status é no-op idempotente.
  */
-async function transitionCharge(pool, product, chargeId, toStatus, source, log) {
+export async function transitionCharge(pool, product, chargeId, toStatus, source, log) {
   const client = await pool.connect();
   let delivery = null, charge = null, changed = false;
   try {
@@ -141,7 +144,7 @@ async function transitionCharge(pool, product, chargeId, toStatus, source, log) 
         [chargeId, toStatus]);
       charge = updated.rows[0];
       changed = true;
-      if (toStatus === "paid" && charge.provider_code === "sandbox")
+      if (toStatus === "paid" && ["sandbox", "z2pay"].includes(charge.provider_code))
         await client.query(
           `update public.zp_charge_split_entries
               set status='paid', paid_at=coalesce(paid_at,now()), updated_at=now()
@@ -174,6 +177,51 @@ async function transitionCharge(pool, product, chargeId, toStatus, source, log) 
   return { charge, changed, webhook };
 }
 
+/**
+ * Resolve company_account_id/autonomous_account_id do contrato para o
+ * recebedor do Pay: aceita participantId (uuid de POST /api/v1/recipients)
+ * ou externalRecipientId (rec_...), sempre dentro do produto. No
+ * provider z2pay, sincroniza o KYC antes (status active é a trava).
+ */
+async function resolveChargeRecipients(pool, product, input, providerCode) {
+  const resolveOne = async (accountId) => {
+    if (!accountId) return null;
+    const result = await pool.query(
+      `select p.id as participant_id, r.external_recipient_id, r.provider_status,
+              coalesce(r.kyc_status, p.kyc_status)::text as kyc_status
+         from public.zp_product_organization_links l
+         join public.zp_participants p on p.id = l.participant_id
+         left join public.zp_provider_recipients r
+           on r.participant_id = p.id and r.provider_code = 'z2pay'
+        where l.product_id = $1
+          and (p.id::text = $2 or r.external_recipient_id = $2)
+        limit 1`,
+      [product.id, accountId]);
+    if (!result.rowCount) return null;
+    const row = result.rows[0];
+    const recipient = {
+      participantId: row.participant_id,
+      externalRecipientId: row.external_recipient_id,
+      providerStatus: row.provider_status,
+      kycStatus: row.kyc_status,
+    };
+    if (providerCode === "z2pay" && recipient.externalRecipientId) {
+      const synced = await syncRecipientFromProvider(
+        pool, recipient.participantId, recipient.externalRecipientId)
+        .catch(() => { throw new ChargeError(
+          "Pagamento online indisponível no momento. Tente novamente mais tarde.",
+          503, "charge_provider_not_ready"); });
+      recipient.providerStatus = synced.providerStatus ?? recipient.providerStatus;
+      recipient.kycStatus = synced.kycStatus ?? recipient.kycStatus;
+    }
+    return recipient;
+  };
+  return {
+    company: await resolveOne(input.recipients.company_account_id),
+    autonomous: await resolveOne(input.recipients.autonomous_account_id),
+  };
+}
+
 export async function registerChargeRoutes(app, pool) {
   app.post("/v1/charges", async (request, reply) => {
     const product = await authenticateProductApiKey(pool, request, reply, "payments:write", "contract");
@@ -203,10 +251,11 @@ export async function registerChargeRoutes(app, pool) {
       const provider = getChargeProvider();
       provider.assertUsable(product); // indisponível = nada é criado nem retido
 
+      const recipients = await resolveChargeRecipients(pool, product, input, provider.code);
       const chargeId = randomUUID();
       const checkoutToken = randomBytes(24).toString("base64url");
       const created = await provider.createCharge({
-        chargeId, input, checkoutToken, apiPublicUrl: apiPublicUrl(),
+        chargeId, input, checkoutToken, apiPublicUrl: apiPublicUrl(), recipients,
       });
 
       const client = await pool.connect();
@@ -217,18 +266,24 @@ export async function registerChargeRoutes(app, pool) {
              (id, product_id, environment, external_reference, idempotency_key, request_hash,
               amount_minor, currency, method, status, description, payer, recipients, split,
               return_url, metadata, provider_code, provider_charge_id, checkout_url,
-              pix_qr_code, pix_payload, bank_slip_url, checkout_token_hash)
+              pix_qr_code, pix_payload, bank_slip_url, checkout_token_hash,
+              provider_payment_id, provider_status)
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11::jsonb,$12::jsonb,$13::jsonb,
-                   $14,$15::jsonb,$16,$17,$18,$19,$20,$21,$22)
+                   $14,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,$24)
            on conflict do nothing
            returning ${CHARGE_COLUMNS}`,
           [chargeId, product.id, product.environment, input.externalReference, idempotencyKey,
            requestHash, input.amountMinor, input.currency, input.method, input.description,
            JSON.stringify(input.payer), JSON.stringify(input.recipients),
            JSON.stringify({ ...input.splitMinor, autonomous_share_pct: input.autonomousSharePct }),
-           input.returnUrl, JSON.stringify(input.metadata), provider.code,
+           input.returnUrl,
+           JSON.stringify(created.splitAdjustmentMinor
+             ? { ...input.metadata, provider_split_adjustment_minor: created.splitAdjustmentMinor }
+             : input.metadata),
+           provider.code,
            created.providerChargeId, created.checkoutUrl, created.pixQrCode,
-           created.pixPayload, created.bankSlipUrl, sha(checkoutToken)]);
+           created.pixPayload, created.bankSlipUrl, sha(checkoutToken),
+           created.providerPaymentId ?? null, created.providerStatus ?? null]);
         if (!inserted.rowCount) {
           // Corrida com a mesma chave: devolve a cobrança que venceu.
           await client.query("rollback");
@@ -243,12 +298,24 @@ export async function registerChargeRoutes(app, pool) {
             throw new ChargeError("Esta referência já foi usada com dados diferentes.", 409, "idempotency_conflict");
           return reply.code(200).send(publicCharge(winner.rows[0]));
         }
-        for (const entry of splitEntries(input))
+        const entries = created.splitEntries ?? splitEntries(input).map((entry) => ({
+          ...entry,
+          participantId: recipients[entry.beneficiaryType]?.participantId ?? null,
+          recipientId: recipients[entry.beneficiaryType]?.externalRecipientId ?? null,
+        }));
+        for (const entry of entries)
           await client.query(
             `insert into public.zp_charge_split_entries
-               (charge_id, beneficiary_type, amount_minor, pix_key, account_id)
-             values ($1,$2,$3,$4,$5)`,
-            [chargeId, entry.beneficiaryType, entry.amountMinor, entry.pixKey, entry.accountId]);
+               (charge_id, beneficiary_type, amount_minor, pix_key, account_id,
+                participant_id, external_recipient_id)
+             values ($1,$2,$3,$4,$5,$6,$7)`,
+            [chargeId, entry.beneficiaryType, entry.amountMinor,
+             entry.pixKey ?? (entry.beneficiaryType === "company"
+               ? input.recipients.company_pix_key
+               : entry.beneficiaryType === "autonomous"
+                 ? input.recipients.autonomous_pix_key : null),
+             entry.accountId ?? entry.recipientId ?? null,
+             entry.participantId ?? null, entry.recipientId ?? null]);
         await client.query(
           `insert into public.zp_charge_status_events (charge_id, to_status, source)
            values ($1,'pending','api')`, [chargeId]);
@@ -271,8 +338,25 @@ export async function registerChargeRoutes(app, pool) {
     try {
       if (!uuidRe.test(request.params.id))
         throw new ChargeError("Cobrança não encontrada.", 404, "charge_not_found");
-      const charge = await findCharge(pool, product, request.params.id);
+      let charge = await findCharge(pool, product, request.params.id);
       if (!charge) throw new ChargeError("Cobrança não encontrada.", 404, "charge_not_found");
+      // Polling reconcilia com a Z2PAY se o webhook atrasar.
+      if (charge.provider_code === "z2pay" && charge.provider_charge_id &&
+          ["pending", "paid"].includes(charge.status)) {
+        try {
+          const provider = getChargeProvider();
+          const providerStatus = await provider.fetchChargeStatus(charge.provider_charge_id);
+          const mapped = {
+            paid: "paid", refunded: "refunded", partially_refunded: "refunded",
+            chargeback: "charged_back", canceled: "cancelled",
+            refused: "failed", failed: "failed",
+          }[providerStatus];
+          if (mapped && mapped !== charge.status) {
+            const result = await transitionCharge(pool, product, charge.id, mapped, "provider_webhook", request.log);
+            charge = result.charge;
+          }
+        } catch { /* webhook continua sendo a fonte; polling não falha */ }
+      }
       return publicCharge(charge);
     } catch (error) {
       return sendError(reply, error);
@@ -296,7 +380,12 @@ export async function registerChargeRoutes(app, pool) {
       if (provider.code !== charge.provider_code)
         throw new ChargeError(
           "Estorno indisponível no momento. Tente novamente mais tarde.", 503, "charge_provider_not_ready");
-      await provider.refundCharge({ charge });
+      const refund = await provider.refundCharge({
+        charge,
+        reason: typeof request.body?.reason === "string" ? request.body.reason.slice(0, 500) : undefined,
+      });
+      if (refund.pending)
+        return { ...publicCharge(charge), refund_pending: true };
       const result = await transitionCharge(pool, product, charge.id, "refunded", "api", request.log);
       return { ...publicCharge(result.charge), webhook: result.webhook };
     } catch (error) {

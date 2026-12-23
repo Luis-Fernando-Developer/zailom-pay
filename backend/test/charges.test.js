@@ -102,7 +102,7 @@ test("estorno reverte a divisão inteira", () => {
   assert.ok(canTransition("paid", "paid")); // reaplicação idempotente
 });
 
-test("sandbox é determinístico e recusa chave live; z2pay ainda não ligado recusa", async () => {
+test("sandbox é determinístico e recusa chave live; z2pay sem config recusa", async () => {
   const sandbox = getChargeProvider({ ZAILOM_PAY_CHARGE_PROVIDER: "sandbox" });
   const input = validateChargeInput(validBody());
   const a = await sandbox.createCharge({
@@ -117,6 +117,8 @@ test("sandbox é determinístico e recusa chave live; z2pay ainda não ligado re
     (e) => e.code === "charge_provider_not_ready");
   const z2pay = getChargeProvider({ ZAILOM_PAY_CHARGE_PROVIDER: "z2pay" });
   assert.throws(() => z2pay.assertUsable({ environment: "sandbox" }),
+    (e) => e.code === "charge_provider_not_ready" && e.status === 503);
+  assert.throws(() => z2pay.assertUsable({ environment: "production" }),
     (e) => e.code === "charge_provider_not_ready" && e.status === 503);
 });
 

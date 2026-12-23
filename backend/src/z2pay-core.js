@@ -1,0 +1,357 @@
+// Zailom Pay — núcleo puro da ligação com a Z2PAY (docs.z2pay.com).
+// Sem banco, sem rede: mapeamentos e regras testáveis de forma
+// determinística. Valores sempre em centavos inteiros, como na Z2PAY.
+//
+// Fatos da documentação oficial usados aqui:
+// - Recebedor só é destino válido de split com status "active"
+//   (evento recipient.approved); estados: new, pending,
+//   awaiting_liveness, active, refused.
+// - Split vai em payments[].split (inline) ao criar a transação
+//   (POST /transactions); exatamente um item liable, pelo menos um
+//   processingFee, recebedor titular (owner, GET /recipients/owner)
+//   em toda opção com split; valueType "fixed" = centavos e a soma
+//   dos itens é o valor do pagamento.
+// - referenceCode/additionalInfo são campos de entrada da transação e
+//   voltam nos webhooks transaction.* (envelope {id,type,data,...}).
+// - Saque: POST /withdrawals {recipientId, amount, currency:"BRL"}
+//   para a conta bancária validada do recebedor (titularidade
+//   confirmada); não há saque para chave PIX avulsa na documentação.
+//   Saldo sacável: GET /wallets/owner/:ownerId/balance.
+// - Estorno: POST /transactions/:id/refund {reason} (obrigatório),
+//   Idempotency-Key suportado.
+import { ChargeError } from "./charges-core.js";
+
+/** Status do vínculo Z2PAY -> kyc_status interno (zp_kyc_status). */
+export function mapRecipientStatus(value) {
+  const s = String(value ?? "").toLowerCase();
+  if (["active", "approved", "verified", "completed"].includes(s)) return "approved";
+  if (["refused", "rejected", "denied"].includes(s)) return "rejected";
+  if (["awaiting_liveness", "action_required", "pending_documents",
+       "needs_action", "documents_required"].includes(s)) return "action_required";
+  if (["under_review", "in_review", "processing", "analysis"].includes(s)) return "under_review";
+  if (["suspended", "blocked"].includes(s)) return "suspended";
+  if (["pending", "created", "waiting", "new"].includes(s)) return "pending";
+  return null;
+}
+
+/** Sem KYC aprovado (status active) não é destino de split nem saca. */
+export function assertRecipientApproved(recipient, beneficiaryType) {
+  const label = beneficiaryType === "autonomous" ? "O profissional" : "A empresa";
+  if (!recipient?.externalRecipientId)
+    throw new ChargeError(
+      `${label} ainda não concluiu o cadastro de recebedor. Pagamento online indisponível no momento.`,
+      422, "recipient_not_onboarded");
+  if (recipient.providerStatus !== "active" && recipient.kycStatus !== "approved")
+    throw new ChargeError(
+      `${label} ainda não teve o cadastro aprovado (KYC) para receber pagamentos. Pagamento online indisponível no momento.`,
+      422, "recipient_kyc_not_approved");
+}
+
+/**
+ * Ambiente do produto x ambiente Z2PAY. Sandbox só com chave test e
+ * base sandbox; produção só com Z2PAY_ENVIRONMENT=production, provider
+ * z2pay e base de produção. Nunca primeiro teste com dinheiro real.
+ */
+export function z2payEnvironmentDecision(productEnvironment, env = {}) {
+  const z2payEnv = (env.Z2PAY_ENVIRONMENT ?? "sandbox").trim().toLowerCase();
+  const provider = (env.ZAILOM_PAY_CHARGE_PROVIDER ?? "sandbox").trim().toLowerCase();
+  let host = null;
+  try { host = new URL(env.Z2PAY_API_BASE_URL ?? "").hostname; } catch { host = null; }
+  if (env.Z2PAY_ENABLED !== "true" || !env.Z2PAY_API_KEY || !host)
+    return { ok: false, code: "charge_provider_not_ready" };
+  if (productEnvironment === "sandbox")
+    return z2payEnv === "sandbox" && host === "api.sandbox.z2pay.com"
+      ? { ok: true, environment: "sandbox" }
+      : { ok: false, code: "charge_provider_not_ready" };
+  if (productEnvironment === "production")
+    return z2payEnv === "production" && provider === "z2pay" && host === "api.z2pay.com"
+      ? { ok: true, environment: "production" }
+      : { ok: false, code: "charge_provider_not_ready" };
+  return { ok: false, code: "charge_provider_not_ready" };
+}
+
+/** Onboarding de recebedor segue a mesma trava de ambiente. */
+export function recipientEnvironmentAllowed(productEnvironment, env = {}) {
+  const z2payEnv = (env.Z2PAY_ENVIRONMENT ?? "sandbox").trim().toLowerCase();
+  const provider = (env.ZAILOM_PAY_CHARGE_PROVIDER ?? "sandbox").trim().toLowerCase();
+  if (productEnvironment === "sandbox") return z2payEnv === "sandbox";
+  if (productEnvironment === "production")
+    return z2payEnv === "production" && provider === "z2pay";
+  return false;
+}
+
+/**
+ * Monta o split inline (fixed, centavos) da transação.
+ * slices: [{beneficiaryType, recipientId, amountMinor}] com parte > 0
+ * (empresa/autônomo) e owner: {recipientId, amountMinor} (taxa Zailom).
+ * O titular entra sempre: com taxa zero, recebe 1 centavo tirado da
+ * maior fatia (ajuste devolvido em adjustmentMinor para auditoria).
+ * Fatias do mesmo recebedor são somadas. processingFee em todas as
+ * fatias (taxa da Z2PAY dividida proporcionalmente); liable é a
+ * empresa, senão o autônomo, senão o titular.
+ */
+export function buildSplitConfig({ slices, owner, amountMinor }) {
+  const entries = slices
+    .filter((s) => s.amountMinor > 0)
+    .map((s) => ({ ...s }));
+  let adjustmentMinor = 0;
+  const ownerAlreadyIn = entries.some((e) => e.recipientId === owner.recipientId);
+  let ownerAmount = owner.amountMinor;
+  if (ownerAmount <= 0 && !ownerAlreadyIn) {
+    if (!entries.length || amountMinor < 2)
+      throw new ChargeError(
+        "Valor da cobrança insuficiente para a divisão de valores.",
+        422, "split_amount_too_small");
+    const largest = entries.reduce((a, b) => (b.amountMinor > a.amountMinor ? b : a));
+    largest.amountMinor -= 1;
+    ownerAmount = 1;
+    adjustmentMinor = 1;
+  }
+  if (ownerAmount > 0)
+    entries.push({ beneficiaryType: "zailom_fee", recipientId: owner.recipientId, amountMinor: ownerAmount });
+
+  const liableType = entries.some((e) => e.beneficiaryType === "company" && e.amountMinor > 0)
+    ? "company"
+    : entries.some((e) => e.beneficiaryType === "autonomous" && e.amountMinor > 0)
+      ? "autonomous" : "zailom_fee";
+  const liableRecipientId = entries.find((e) => e.beneficiaryType === liableType)?.recipientId;
+
+  const byRecipient = new Map();
+  for (const entry of entries) {
+    if (entry.amountMinor <= 0) continue;
+    const current = byRecipient.get(entry.recipientId) ?? 0;
+    byRecipient.set(entry.recipientId, current + entry.amountMinor);
+  }
+  const config = [...byRecipient.entries()].map(([recipientId, value]) => ({
+    recipientId,
+    value,
+    valueType: "fixed",
+    type: "sale",
+    processingFee: true,
+    liable: recipientId === liableRecipientId,
+  }));
+  const total = config.reduce((sum, item) => sum + item.value, 0);
+  if (total !== amountMinor || config.filter((i) => i.liable).length !== 1)
+    throw new ChargeError("A divisão de valores não fecha com o total da cobrança.", 400, "split_mismatch");
+  return { config, entries, adjustmentMinor };
+}
+
+const PAYMENT_METHODS = { PIX: "pix", BOLETO: "boleto" };
+
+/**
+ * Corpo de POST /transactions. Cartão exige token do Tokenizer
+ * (creditCard.token), que o contrato do Booking não envia: recusa
+ * clara em vez de inventar checkout. PIX/boleto dispensam o objeto
+ * do meio (defaults da Z2PAY: Pix 30 min, boleto 3 dias).
+ */
+export function buildTransactionPayload({ input, splitConfig, chargeId }) {
+  const paymentMethod = PAYMENT_METHODS[input.method];
+  if (!paymentMethod)
+    throw new ChargeError(
+      "Pagamento com cartão indisponível no momento. Use PIX ou boleto.",
+      422, "method_not_supported_by_provider");
+  const document = input.payer.cpf_cnpj ?? "";
+  if (!input.payer.name || !input.payer.email || ![11, 14].includes(document.length))
+    throw new ChargeError(
+      "Para gerar o pagamento, informe nome, e-mail e CPF/CNPJ do cliente.",
+      422, "payer_incomplete_for_provider");
+  const customer = {
+    name: input.payer.name,
+    email: input.payer.email,
+    document,
+    documentType: document.length === 11 ? "cpf" : "cnpj",
+    type: document.length === 11 ? "individual" : "company",
+  };
+  if (input.payer.phone) customer.phone = input.payer.phone;
+  return {
+    referenceCode: input.externalReference,
+    additionalInfo: {
+      zailomChargeId: chargeId,
+      externalReference: input.externalReference,
+      product: "booking",
+    },
+    customer,
+    items: [{
+      description: input.description ?? "Agendamento online",
+      quantity: 1,
+      amount: input.amountMinor,
+    }],
+    payments: [{
+      paymentMethod,
+      amount: input.amountMinor,
+      split: splitConfig,
+    }],
+  };
+}
+
+/** Resposta da transação -> forma interna do provider. */
+export function mapTransactionResponse(data) {
+  const txn = data?.data ?? data;
+  if (!txn || typeof txn.id !== "string" || !txn.id.startsWith("txn_"))
+    throw new ChargeError(
+      "Pagamento online indisponível no momento. Tente novamente mais tarde.",
+      502, "charge_provider_invalid_response");
+  const payment = Array.isArray(txn.payments) ? txn.payments[0] ?? {} : {};
+  return {
+    providerChargeId: txn.id,
+    providerPaymentId: typeof payment.id === "string" ? payment.id : null,
+    providerStatus: typeof txn.status === "string" ? txn.status : null,
+    checkoutUrl: payment.boletoUrl ?? null,
+    pixPayload: payment.pixCopyPaste ?? null,
+    pixQrCode: payment.pixUrl ?? null,
+    bankSlipUrl: payment.boletoUrl ?? null,
+  };
+}
+
+/**
+ * Evento Z2PAY -> ação interna.
+ * {kind:"charge", providerChargeId, toStatus} |
+ * {kind:"recipient", externalRecipientId, kycStatus?, contractSignatureRequired?} |
+ * {kind:"withdrawal", providerWithdrawalId, toStatus} | {kind:"ignore"}
+ */
+export function mapZ2PayWebhookEvent(event) {
+  const type = typeof event?.type === "string" ? event.type : "";
+  const data = event?.data && typeof event.data === "object" ? event.data : {};
+  const chargeStatus = {
+    "transaction.paid": "paid",
+    "transaction.refunded": "refunded",
+    "transaction.chargeback": "charged_back",
+    "transaction.canceled": "cancelled",
+    "transaction.refused": "failed",
+    "transaction.failed": "failed",
+    "payment.paid": "paid",
+    "payment.refunded": "refunded",
+    "payment.chargeback": "charged_back",
+    "refund.refunded": "refunded",
+    "chargeback.lost": "charged_back",
+  }[type];
+  if (chargeStatus) {
+    const providerChargeId = type.startsWith("transaction.")
+      ? data.id : data.transactionId;
+    if (typeof providerChargeId !== "string" || !providerChargeId.startsWith("txn_"))
+      return { kind: "ignore", reason: "sem transactionId" };
+    return {
+      kind: "charge",
+      providerChargeId,
+      toStatus: chargeStatus,
+      amountMinor: Number.isInteger(data.amount) ? data.amount : null,
+    };
+  }
+  if (type.startsWith("recipient.")) {
+    const externalRecipientId = data.id ?? data.recipientId;
+    if (typeof externalRecipientId !== "string" || !externalRecipientId.startsWith("rec_"))
+      return { kind: "ignore", reason: "sem recipientId" };
+    if (type === "recipient.contract_signed")
+      return { kind: "recipient", externalRecipientId, contractSignatureRequired: false };
+    if (type === "recipient.contract_requested")
+      return { kind: "recipient", externalRecipientId, contractSignatureRequired: true };
+    if (type === "recipient.approved")
+      return { kind: "recipient", externalRecipientId, providerStatus: "active", kycStatus: "approved" };
+    if (type === "recipient.refused")
+      return { kind: "recipient", externalRecipientId, providerStatus: "refused", kycStatus: "rejected" };
+    const providerStatus = typeof data.status === "string" ? data.status : null;
+    return {
+      kind: "recipient",
+      externalRecipientId,
+      providerStatus,
+      kycStatus: mapRecipientStatus(providerStatus),
+      contractSignatureRequired:
+        typeof data.contract?.signatureRequired === "boolean"
+          ? data.contract.signatureRequired : undefined,
+    };
+  }
+  if (type.startsWith("withdrawal.")) {
+    const toStatus = {
+      "withdrawal.requested": "requested",
+      "withdrawal.paid": "paid",
+      "withdrawal.rejected": "failed",
+      "withdrawal.failed": "failed",
+    }[type];
+    if (!toStatus || typeof data.id !== "string" || !data.id.startsWith("wdr_"))
+      return { kind: "ignore", reason: "saque sem mapeamento" };
+    return { kind: "withdrawal", providerWithdrawalId: data.id, toStatus };
+  }
+  return { kind: "ignore", reason: "evento sem ação interna" };
+}
+
+/**
+ * Saldo do recebedor: divisões pagas menos saques vivos
+ * (requested/approved/processing/paid). Estorno reverte a divisão
+ * (sai do crédito) e pode deixar o saldo negativo — nunca saca
+ * com saldo insuficiente.
+ */
+export function computeRecipientBalance({ paidSplitMinor = 0, pendingSplitMinor = 0, withdrawals = [] }) {
+  const live = new Set(["requested", "approved", "processing", "paid"]);
+  const withdrawnMinor = withdrawals
+    .filter((w) => live.has(w.status))
+    .reduce((sum, w) => sum + Number(w.amountMinor ?? w.amount_minor ?? 0), 0);
+  const paidMinor = Number(paidSplitMinor);
+  return {
+    paidSplitMinor: paidMinor,
+    pendingSplitMinor: Number(pendingSplitMinor),
+    withdrawnMinor,
+    availableMinor: paidMinor - withdrawnMinor,
+  };
+}
+
+export function normalizePixKey(type, key) {
+  if (typeof key !== "string" || !key.trim()) return null;
+  const value = key.trim();
+  const t = typeof type === "string" ? type.trim().toLowerCase() : "";
+  if (["cpf", "cnpj", "phone"].includes(t)) return value.replace(/\D/g, "");
+  if (t === "email") return value.toLowerCase();
+  return value;
+}
+
+export function pixKeyTypeOf(key) {
+  if (typeof key !== "string" || !key.trim()) return null;
+  const value = key.trim();
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return "email";
+  const digits = value.replace(/\D/g, "");
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return "random";
+  if (digits.length === 11 && /^[\d.\-\s]+$/.test(value)) return "cpf";
+  if (digits.length === 14 && /^[\d.\-/\s]+$/.test(value)) return "cnpj";
+  if (digits.length >= 10 && digits.length <= 13) return "phone";
+  return "random";
+}
+
+/**
+ * Travas do pedido de saque (puras): KYC aprovado, saldo, chave PIX
+ * do mesmo titular. registeredPixKey é a chave cadastrada no
+ * recebedor; sem cadastro, só chave CPF/CNPJ igual ao documento do
+ * titular passa (e-mail/telefone/aleatória não provam titularidade).
+ */
+export function assertWithdrawalAllowed({
+  kycStatus, amountMinor, availableMinor, pixKey, pixKeyType,
+  registeredPixKey, registeredPixKeyType, holderDocument,
+}) {
+  if (kycStatus !== "approved")
+    throw new ChargeError(
+      "Cadastro ainda não aprovado (KYC): o saque só é liberado depois da aprovação.",
+      422, "recipient_kyc_not_approved");
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0)
+    throw new ChargeError("Valor do saque inválido.", 400, "invalid_amount");
+  if (amountMinor > availableMinor)
+    throw new ChargeError("Saldo insuficiente para este saque.", 422, "insufficient_balance");
+  const type = pixKeyType ?? pixKeyTypeOf(pixKey);
+  const normalized = normalizePixKey(type, pixKey);
+  if (!normalized)
+    throw new ChargeError("Informe a chave PIX de recebimento.", 400, "pix_key_missing");
+  if (registeredPixKey) {
+    const registered = normalizePixKey(registeredPixKeyType ?? type, registeredPixKey);
+    if (normalized !== registered)
+      throw new ChargeError(
+        "A chave PIX informada não é a cadastrada para este recebedor. O saque só sai para a chave do mesmo titular.",
+        422, "pix_key_mismatch");
+  } else if (["cpf", "cnpj"].includes(type)) {
+    if (normalized !== String(holderDocument ?? "").replace(/\D/g, ""))
+      throw new ChargeError(
+        "A chave PIX informada não pertence ao titular do cadastro.",
+        422, "pix_key_mismatch");
+  } else {
+    throw new ChargeError(
+      "Cadastre a chave PIX do recebedor antes de sacar (a chave precisa ser do mesmo titular).",
+      422, "pix_key_not_registered");
+  }
+  return { pixKeyType: type, pixKey: normalized };
+}
