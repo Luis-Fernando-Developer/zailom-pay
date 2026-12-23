@@ -6,6 +6,16 @@
 // respeita o withdrawableBalance da carteira na Z2PAY
 // (GET /wallets/owner/:ownerId/balance — liquidação pode segurar parte).
 //
+// Reservas informadas pelo Booking (ex.: salário de funcionário fixo,
+// que não tem carteira; datas configuradas no Booking):
+// POST/GET /api/v1/recipients/:participantId/reserves,
+// POST .../reserves/:id/release, POST .../reserves/:id/execute.
+// Saldo disponível já desconta reserva ativa; saque da empresa só do
+// não reservado. Execução do salário via PIX a terceiro não existe na
+// documentação Z2PAY (saque só p/ conta validada do próprio
+// recebedor): provider z2pay recusa documentada e a reserva fica
+// ativa; sandbox simulado marca pago fictício.
+//
 // Saque: POST /api/v1/recipients/:participantId/withdrawals
 // { amount (reais), pix_key, pix_key_type? } + Idempotency-Key.
 // Travas: KYC aprovado, saldo, chave PIX do mesmo titular (cadastrada
@@ -18,8 +28,10 @@ import { createHash } from "node:crypto";
 import { authenticateProductApiKey } from "./integrations.js";
 import { ChargeError, fromMinor, toMinor } from "./charges-core.js";
 import {
-  assertWithdrawalAllowed, computeRecipientBalance, mapRecipientStatus,
-  recipientEnvironmentAllowed, z2payEnvironmentDecision,
+  assertReserveAllowed, assertWithdrawalAllowed, computeRecipientBalance,
+  mapRecipientStatus, normalizePixKey, pixKeyTypeOf,
+  recipientEnvironmentAllowed, salaryExecutionDecision,
+  z2payEnvironmentDecision,
 } from "./z2pay-core.js";
 import { z2payRequest } from "./providers/z2pay.js";
 
@@ -92,11 +104,19 @@ async function internalBalance(client, participantId, environment) {
        from public.zp_payout_requests
       where participant_id = $1 and environment = $2`,
     [participantId, environment]);
+  const reserves = await client.query(
+    `select amount_minor::text as amount_minor, status
+       from public.zp_recipient_reserves
+      where participant_id = $1 and environment = $2`,
+    [participantId, environment]);
   return computeRecipientBalance({
     paidSplitMinor: Number(splits.rows[0].paid),
     pendingSplitMinor: Number(splits.rows[0].pending),
     withdrawals: withdrawals.rows.map((w) => ({
       amountMinor: Number(w.amount_minor), status: w.status,
+    })),
+    reserves: reserves.rows.map((r) => ({
+      amountMinor: Number(r.amount_minor), status: r.status,
     })),
   });
 }
@@ -141,6 +161,8 @@ export async function registerRecipientBalanceRoutes(app, pool) {
         contract_signature_required: recipient.contract_signature_required,
         currency: "BRL",
         available: fromMinor(balance.availableMinor),
+        reserved: fromMinor(balance.reservedMinor),
+        gross_available: fromMinor(balance.grossAvailableMinor),
         paid_split: fromMinor(balance.paidSplitMinor),
         pending_split: fromMinor(balance.pendingSplitMinor),
         withdrawn: fromMinor(balance.withdrawnMinor),
@@ -380,6 +402,207 @@ export async function registerRecipientBalanceRoutes(app, pool) {
             set status = 'cancelled', processed_at = now(), updated_at = now()
           where id = $1 returning ${WITHDRAWAL_COLUMNS}`, [withdrawalId]);
       return publicWithdrawal(done.rows[0]);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  const RESERVE_COLUMNS = `id, participant_id, purpose, amount_minor::text,
+    currency, status, external_reference, scheduled_date,
+    beneficiary_name, beneficiary_pix_key_type, execution_status,
+    failure_code, executed_at, released_at, request_hash, created_at, updated_at`;
+  const publicReserve = (row) => ({
+    id: row.id,
+    participant_id: row.participant_id,
+    purpose: row.purpose,
+    amount: fromMinor(row.amount_minor),
+    currency: row.currency,
+    status: row.status,
+    external_reference: row.external_reference ?? null,
+    scheduled_date: row.scheduled_date
+      ? new Date(row.scheduled_date).toISOString().slice(0, 10) : null,
+    beneficiary_name: row.beneficiary_name ?? null,
+    beneficiary_pix_key_type: row.beneficiary_pix_key_type ?? null,
+    execution_status: row.execution_status,
+    failure_code: row.failure_code ?? null,
+    executed_at: row.executed_at ? new Date(row.executed_at).toISOString() : null,
+    created_at: row.created_at ? new Date(row.created_at).toISOString() : null,
+  });
+
+  // Reserva informada pelo Booking sobre a carteira (salário etc.).
+  app.post("/api/v1/recipients/:participantId/reserves", async (request, reply) => {
+    const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
+    if (!product) return;
+    try {
+      const id = request.params.participantId;
+      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      const body = request.body ?? {};
+      const amountMinor = toMinor(body.amount);
+      const purpose = body.purpose === "salary" ? "salary" : "other";
+      const externalReference = typeof body.external_reference === "string"
+        ? body.external_reference.slice(0, 160) : null;
+      const scheduledDate = typeof body.scheduled_date === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(body.scheduled_date) ? body.scheduled_date : null;
+      if (body.scheduled_date && !scheduledDate)
+        throw new ChargeError("Data programada inválida (use AAAA-MM-DD).", 400, "invalid_scheduled_date");
+      const beneficiary = body.beneficiary && typeof body.beneficiary === "object" ? body.beneficiary : {};
+      const beneficiaryName = typeof beneficiary.name === "string" ? beneficiary.name.slice(0, 200) : null;
+      const beneficiaryDocument = typeof beneficiary.document === "string"
+        ? beneficiary.document.replace(/\D/g, "") : null;
+      const beneficiaryPixKeyRaw = typeof beneficiary.pix_key === "string" ? beneficiary.pix_key : null;
+      const beneficiaryPixKeyType = typeof beneficiary.pix_key_type === "string"
+        ? beneficiary.pix_key_type.toLowerCase()
+        : (beneficiaryPixKeyRaw ? pixKeyTypeOf(beneficiaryPixKeyRaw) : null);
+      const beneficiaryPixKey = beneficiaryPixKeyRaw
+        ? normalizePixKey(beneficiaryPixKeyType, beneficiaryPixKeyRaw) : null;
+      if (purpose === "salary" && (!beneficiaryName || !beneficiaryPixKey ||
+          ![11, 14].includes(beneficiaryDocument?.length ?? 0)))
+        throw new ChargeError(
+          "Reserva de salário exige beneficiário com nome, CPF/CNPJ e chave PIX.",
+          400, "invalid_beneficiary");
+      const headerKey = typeof request.headers["idempotency-key"] === "string"
+        ? request.headers["idempotency-key"].trim() : "";
+      if (!/^[A-Za-z0-9_.:-]{8,200}$/.test(headerKey))
+        throw new ChargeError("Informe o header Idempotency-Key da reserva.", 400, "invalid_idempotency_key");
+      const idempotencyKey = `reserve:${product.code}:${product.environment}:${headerKey}`;
+      const requestHash = sha(JSON.stringify({
+        id, amountMinor, purpose, externalReference, scheduledDate,
+        beneficiaryName, beneficiaryDocument, beneficiaryPixKey, beneficiaryPixKeyType,
+      }));
+      const existing = await pool.query(
+        `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves where idempotency_key = $1`,
+        [idempotencyKey]);
+      if (existing.rowCount) {
+        if (existing.rows[0].request_hash && existing.rows[0].request_hash !== requestHash)
+          throw new ChargeError("Esta chave de idempotência já foi usada com dados diferentes.", 409, "idempotency_conflict");
+        return reply.code(200).send(publicReserve(existing.rows[0]));
+      }
+      const recipient = await findProductRecipient(pool, product, id);
+      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      const client = await pool.connect();
+      try {
+        await client.query("begin");
+        await client.query("select pg_advisory_xact_lock(hashtext($1))", [`withdrawal:${id}:${product.environment}`]);
+        const balance = await internalBalance(client, id, product.environment);
+        assertReserveAllowed({
+          kycStatus: recipient.kyc_status, amountMinor,
+          availableMinor: balance.availableMinor,
+        });
+        const inserted = await client.query(
+          `insert into public.zp_recipient_reserves
+             (participant_id, product_id, environment, purpose, amount_minor,
+              external_reference, scheduled_date, beneficiary_name,
+              beneficiary_document, beneficiary_pix_key_type,
+              beneficiary_pix_key, idempotency_key, request_hash)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           returning ${RESERVE_COLUMNS}`,
+          [id, product.id, product.environment, purpose, amountMinor,
+           externalReference, scheduledDate, beneficiaryName,
+           beneficiaryDocument, beneficiaryPixKeyType, beneficiaryPixKey,
+           idempotencyKey, requestHash]);
+        await client.query("commit");
+        return reply.code(201).send(publicReserve(inserted.rows[0]));
+      } catch (error) {
+        await client.query("rollback").catch(() => {});
+        if (error.code === "23505") {
+          const winner = await pool.query(
+            `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves where idempotency_key = $1`,
+            [idempotencyKey]);
+          if (winner.rowCount) return reply.code(200).send(publicReserve(winner.rows[0]));
+        }
+        throw error;
+      } finally {
+        client.release();
+      }
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.get("/api/v1/recipients/:participantId/reserves", async (request, reply) => {
+    const product = await authenticateProductApiKey(pool, request, reply, "payouts:read", "contract");
+    if (!product) return;
+    try {
+      const id = request.params.participantId;
+      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      const recipient = await findProductRecipient(pool, product, id);
+      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      const result = await pool.query(
+        `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves
+          where participant_id = $1 and product_id = $2 and environment = $3
+          order by created_at desc limit 100`,
+        [id, product.id, product.environment]);
+      return { reserves: result.rows.map(publicReserve) };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post("/api/v1/recipients/:participantId/reserves/:reserveId/release", async (request, reply) => {
+    const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
+    if (!product) return;
+    try {
+      const { participantId, reserveId } = request.params;
+      if (!UUID_RE.test(participantId) || !UUID_RE.test(reserveId))
+        throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+      const done = await pool.query(
+        `update public.zp_recipient_reserves
+            set status = 'released', execution_status = 'released',
+                released_at = now(), updated_at = now()
+          where id = $1 and participant_id = $2 and product_id = $3 and status = 'active'
+          returning ${RESERVE_COLUMNS}`,
+        [reserveId, participantId, product.id]);
+      if (!done.rowCount) {
+        const found = await pool.query(
+          `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves
+            where id = $1 and participant_id = $2 and product_id = $3`,
+          [reserveId, participantId, product.id]);
+        if (!found.rowCount) throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+        return publicReserve(found.rows[0]);
+      }
+      return publicReserve(done.rows[0]);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  // Ponto de execução do salário: sandbox simulado paga fictício;
+  // provider z2pay recusa documentada (sem transferência a terceiro
+  // na doc) e a reserva segue ativa, sem mover dinheiro.
+  app.post("/api/v1/recipients/:participantId/reserves/:reserveId/execute", async (request, reply) => {
+    const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
+    if (!product) return;
+    try {
+      const { participantId, reserveId } = request.params;
+      if (!UUID_RE.test(participantId) || !UUID_RE.test(reserveId))
+        throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+      const found = await pool.query(
+        `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves
+          where id = $1 and participant_id = $2 and product_id = $3`,
+        [reserveId, participantId, product.id]);
+      if (!found.rowCount) throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+      const reserve = found.rows[0];
+      if (reserve.status === "consumed") return publicReserve(reserve);
+      if (reserve.status !== "active")
+        throw new ChargeError("Esta reserva não está ativa.", 409, "invalid_transition");
+      const providerMode = (process.env.ZAILOM_PAY_CHARGE_PROVIDER ?? "sandbox").trim().toLowerCase();
+      const decision = salaryExecutionDecision(providerMode, product.environment);
+      if (!decision.ok) {
+        await pool.query(
+          `update public.zp_recipient_reserves
+              set execution_status = 'refused', failure_code = $2, updated_at = now()
+            where id = $1`,
+          [reserveId, decision.code]);
+        throw new ChargeError(decision.message, 503, decision.code);
+      }
+      const done = await pool.query(
+        `update public.zp_recipient_reserves
+            set status = 'consumed', execution_status = 'paid_simulated',
+                executed_at = now(), failure_code = null, updated_at = now()
+          where id = $1 and status = 'active'
+          returning ${RESERVE_COLUMNS}`,
+        [reserveId]);
+      return { ...publicReserve(done.rows[0] ?? reserve), simulated: true };
     } catch (error) {
       return sendError(reply, error);
     }

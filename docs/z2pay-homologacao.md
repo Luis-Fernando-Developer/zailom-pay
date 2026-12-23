@@ -57,9 +57,22 @@ Limites conhecidos (documentados, sem inventar endpoint):
   da maior fatia (ajuste registrado em
   `metadata.provider_split_adjustment_minor` da cobrança), porque o
   titular é obrigatório em toda opção com split.
-- **Liquidação**: saldo interno (divisões pagas − saques) pode estar
-  à frente do `withdrawableBalance` da Z2PAY; o saque respeita os
-  dois tetos.
+- **Liquidação**: saldo interno (divisões pagas − saques − reservas)
+  pode estar à frente do `withdrawableBalance` da Z2PAY; o saque
+  respeita os dois tetos.
+- **Modelo carteira / salário de fixo** (Luis, 2026-12-23): PIX só no
+  saque/transferência; saldo na carteira da empresa/autônomo; fixo
+  sem carteira, salário sai da carteira da empresa via PIX nas datas
+  configuradas no Booking. O Pay guarda a reserva informada pelo
+  Booking (`POST /api/v1/recipients/:id/reserves`, migration 017) e o
+  saldo disponível já a desconta — saque da empresa só do não
+  reservado. **Ponto de execução** `POST .../reserves/:id/execute`:
+  a doc Z2PAY lida não tem transferência PIX a terceiro (saque só
+  para conta validada do próprio recebedor; transferência só aparece
+  em reembolso de boleto), então no provider `z2pay` recusa com
+  `503 salary_transfer_not_available`, reserva ativa, nenhum dinheiro
+  move; sandbox simulado marca `paid_simulated`. Empresa sem CNPJ:
+  recebedor PF da dona (CPF + `personName`) é válido e opera igual.
 
 ## Variáveis (só nomes)
 
@@ -88,8 +101,8 @@ Escopos da chave de produto do Booking: `payments:write`,
 
 ## Roteiro sandbox exato
 
-1. Redeploy da stack do Pay; conferir `GET /health` (migration
-   `016_z2pay_recipients_balance_withdrawals` aplica no start).
+1. Redeploy da stack do Pay; conferir `GET /health` (migrations
+   `016`/`017` aplicam no start).
 2. Variáveis de sandbox acima na stack; redeploy.
 3. Painel do Pay → Integrações → chave do produto **booking**,
    ambiente **sandbox**, escopos acima. Configurar no Booking
@@ -132,10 +145,16 @@ Escopos da chave de produto do Booking: `payments:write`,
     - Negativos: valor acima do saldo → `422 insufficient_balance`;
       chave de outro titular → `422 pix_key_mismatch`; sem KYC →
       `422 recipient_kyc_not_approved`.
-11. Estornar a cobrança (`POST /v1/charges/:id/refund`). Esperado:
+11. Reserva de salário: `POST /api/v1/recipients/:id/reserves` com
+    `purpose:"salary"`, beneficiário e `scheduled_date`; conferir
+    `available` caindo e saque acima do não reservado recusando
+    (`422 insufficient_balance`). Execute no provider z2pay recusa
+    `503 salary_transfer_not_available` (reserva segue ativa); no
+    sandbox simulado, `paid_simulated`.
+12. Estornar a cobrança (`POST /v1/charges/:id/refund`). Esperado:
     divisão `reversed`, saldo cai (pode negativar se já sacou),
     webhook `charge.refunded` ao Booking. Estorno pendente (boleto)
     responde `refund_pending: true` e fecha pelo webhook.
-12. Só com tudo acima verde no sandbox, repetir a configuração em
+13. Só com tudo acima verde no sandbox, repetir a configuração em
     produção (variáveis de produção) — primeiro valor real pequeno,
     com recebedores reais aprovados e contrato assinado.

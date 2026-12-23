@@ -52,8 +52,31 @@ com mensagem clara para o cliente final.
   `POST /api/v1/recipients/{participantId}/withdrawals`
   (`Idempotency-Key` obrigatório; `{amount, pix_key, pix_key_type?}`),
   `GET .../withdrawals`, `POST .../withdrawals/{id}/cancel`.
-  Travas: KYC aprovado, saldo (divisões pagas − saques) e chave PIX
+  Travas: KYC aprovado, saldo disponível **não reservado** e chave PIX
   do mesmo titular.
+- **Modelo carteira** (Luis, 2026-12-23): PIX só no saque/transferência;
+  o saldo fica na carteira da empresa/autônomo (divisões pagas).
+  Funcionário fixo **não tem carteira**: o salário sai da carteira da
+  empresa via PIX nas datas configuradas no Booking. O Booking informa
+  a reserva ao Pay — `POST /api/v1/recipients/{participantId}/reserves`
+  (`Idempotency-Key`; `{amount, purpose:"salary", scheduled_date,
+  external_reference, beneficiary:{name, document, pix_key,
+  pix_key_type}}`), `GET .../reserves`,
+  `POST .../reserves/{id}/release` e o ponto de execução
+  `POST .../reserves/{id}/execute`. O saldo (`available`) já desconta
+  reserva ativa (`reserved`, `gross_available` também retornam) e o
+  saque da empresa só sai do não reservado. **Execução do salário:**
+  a documentação Z2PAY não cobre transferência PIX a terceiro (saque
+  só para a conta validada do próprio recebedor), então no provider
+  `z2pay` o execute recusa com `503 salary_transfer_not_available` e
+  a reserva permanece ativa, sem mover dinheiro; no sandbox simulado
+  marca `paid_simulated`. Destrava quando houver endpoint/contrato de
+  transferência a terceiro na Z2PAY.
+- **Empresa sem CNPJ**: recebedor pessoa física da dona é válido —
+  `POST /api/v1/recipients` com CPF em `taxId`, nome civil em
+  `personName` (nome da empresa vai em `displayName`/`legalName`),
+  chave PIX da titular; resposta traz `documentType:"individual"`.
+  Carteira, split, reserva e saque funcionam igual.
 
 A divisão é congelada na criação em `zp_charge_split_entries`
 (uma linha por beneficiário com parte > 0: `pending → paid → reversed`).
@@ -106,7 +129,8 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
 A divisão é congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
 reversed`). Migrações `015_booking_charges` e
-`016_z2pay_recipients_balance_withdrawals`, aplicadas no start.
+`016_z2pay_recipients_balance_withdrawals` e
+`017_recipient_reserves_salary`, aplicadas no start.
 
 ## Segredos a criar (só nomes; nenhum valor no Git)
 
@@ -127,7 +151,7 @@ No Booking (secrets das Edge Functions):
 
 ## Roteiro sandbox ponta a ponta (sem dinheiro real)
 
-1. Redeploy da stack do Pay (migrações 015/016 aplicam no start) e
+1. Redeploy da stack do Pay (migrações 015/016/017 aplicam no start) e
    conferir `GET /health`.
 2. Painel do Pay → Integrações → emitir chave do produto **booking**,
    ambiente **sandbox**, escopos `payments:write` + `payments:read`.

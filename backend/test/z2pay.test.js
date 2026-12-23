@@ -3,9 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { validateChargeInput } from "../src/charges-core.js";
 import {
-  assertRecipientApproved, assertWithdrawalAllowed, buildSplitConfig,
-  buildTransactionPayload, computeRecipientBalance, mapRecipientStatus,
-  mapZ2PayWebhookEvent, z2payEnvironmentDecision,
+  assertRecipientApproved, assertReserveAllowed, assertWithdrawalAllowed,
+  buildSplitConfig, buildTransactionPayload, computeRecipientBalance,
+  mapRecipientStatus, mapZ2PayWebhookEvent, salaryExecutionDecision,
+  z2payEnvironmentDecision,
 } from "../src/z2pay-core.js";
 import { getChargeProvider } from "../src/providers/charge-provider.js";
 
@@ -232,4 +233,43 @@ test("provider z2pay recusa split p/ recebedor sem KYC aprovado", async () => {
       },
     }),
     (e) => e.code === "recipient_kyc_not_approved");
+});
+
+test("carteira: reserva de salário sai do disponível; saque só do não reservado", () => {
+  const balance = computeRecipientBalance({
+    paidSplitMinor: 100000,
+    withdrawals: [{ amountMinor: 10000, status: "paid" }],
+    reserves: [
+      { amountMinor: 60000, status: "active" },   // salário reservado
+      { amountMinor: 5000, status: "consumed" },  // salário já pago
+      { amountMinor: 7000, status: "released" },  // liberada: não debita
+    ],
+  });
+  assert.equal(balance.grossAvailableMinor, 85000);
+  assert.equal(balance.reservedMinor, 60000);
+  assert.equal(balance.availableMinor, 25000);
+  // Saque acima do disponível não reservado é recusado mesmo cabendo no bruto.
+  assert.throws(() => assertWithdrawalAllowed({
+    kycStatus: "approved", amountMinor: 25001,
+    availableMinor: balance.availableMinor,
+    pixKey: "empresa@example.com", pixKeyType: "email",
+    registeredPixKey: "empresa@example.com", registeredPixKeyType: "email",
+    holderDocument: "11222333000181",
+  }), (e) => e.code === "insufficient_balance");
+  assert.throws(() => assertReserveAllowed({
+    kycStatus: "approved", amountMinor: 25001, availableMinor: balance.availableMinor,
+  }), (e) => e.code === "insufficient_balance");
+  assert.throws(() => assertReserveAllowed({
+    kycStatus: "pending", amountMinor: 100, availableMinor: balance.availableMinor,
+  }), (e) => e.code === "recipient_kyc_not_approved");
+});
+
+test("salário a terceiro: z2pay recusa documentada; sandbox simula", () => {
+  assert.deepEqual(salaryExecutionDecision("sandbox", "sandbox"),
+    { ok: true, simulated: true });
+  const refused = salaryExecutionDecision("z2pay", "sandbox");
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "salary_transfer_not_available");
+  assert.equal(salaryExecutionDecision("sandbox", "production").ok, false);
+  assert.equal(salaryExecutionDecision("z2pay", "production").ok, false);
 });

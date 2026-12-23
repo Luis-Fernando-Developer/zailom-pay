@@ -275,22 +275,69 @@ export function mapZ2PayWebhookEvent(event) {
 }
 
 /**
- * Saldo do recebedor: divisões pagas menos saques vivos
- * (requested/approved/processing/paid). Estorno reverte a divisão
- * (sai do crédito) e pode deixar o saldo negativo — nunca saca
- * com saldo insuficiente.
+ * Saldo da carteira do recebedor (empresa/autônomo): divisões pagas
+ * menos saques vivos (requested/approved/processing/paid), menos
+ * reservas ativas informadas pelo Booking (ex.: salário de fixo, que
+ * não tem carteira) e menos reservas de salário já consumidas.
+ * Saque da empresa só sai do disponível não reservado. Estorno
+ * reverte a divisão (sai do crédito) e pode deixar o saldo negativo.
  */
-export function computeRecipientBalance({ paidSplitMinor = 0, pendingSplitMinor = 0, withdrawals = [] }) {
+export function computeRecipientBalance({
+  paidSplitMinor = 0, pendingSplitMinor = 0, withdrawals = [], reserves = [],
+}) {
   const live = new Set(["requested", "approved", "processing", "paid"]);
   const withdrawnMinor = withdrawals
     .filter((w) => live.has(w.status))
     .reduce((sum, w) => sum + Number(w.amountMinor ?? w.amount_minor ?? 0), 0);
+  const amountOf = (r) => Number(r.amountMinor ?? r.amount_minor ?? 0);
+  const reservedMinor = reserves
+    .filter((r) => r.status === "active")
+    .reduce((sum, r) => sum + amountOf(r), 0);
+  const consumedReserveMinor = reserves
+    .filter((r) => r.status === "consumed")
+    .reduce((sum, r) => sum + amountOf(r), 0);
   const paidMinor = Number(paidSplitMinor);
+  const grossAvailableMinor = paidMinor - withdrawnMinor - consumedReserveMinor;
   return {
     paidSplitMinor: paidMinor,
     pendingSplitMinor: Number(pendingSplitMinor),
     withdrawnMinor,
-    availableMinor: paidMinor - withdrawnMinor,
+    reservedMinor,
+    consumedReserveMinor,
+    grossAvailableMinor,
+    availableMinor: grossAvailableMinor - reservedMinor,
+  };
+}
+
+/** Reserva (ex.: salário) só sobre saldo disponível não reservado. */
+export function assertReserveAllowed({ kycStatus, amountMinor, availableMinor }) {
+  if (kycStatus !== "approved")
+    throw new ChargeError(
+      "Cadastro ainda não aprovado (KYC): a carteira só opera depois da aprovação.",
+      422, "recipient_kyc_not_approved");
+  if (!Number.isInteger(amountMinor) || amountMinor <= 0)
+    throw new ChargeError("Valor da reserva inválido.", 400, "invalid_amount");
+  if (amountMinor > availableMinor)
+    throw new ChargeError(
+      "Saldo disponível insuficiente para esta reserva (o já reservado não entra).",
+      422, "insufficient_balance");
+}
+
+/**
+ * Execução do salário do fixo (sem carteira) via PIX da carteira da
+ * empresa: a documentação Z2PAY lida não cobre transferência PIX a
+ * terceiro — saque (POST /withdrawals) só vai para a conta bancária
+ * validada do próprio recebedor. Sem inventar endpoint: no provider
+ * z2pay a execução recusa e a reserva fica ativa; no sandbox
+ * simulado marca pago fictício p/ testar o fluxo sem dinheiro real.
+ */
+export function salaryExecutionDecision(providerMode, productEnvironment) {
+  if (providerMode === "sandbox" && productEnvironment === "sandbox")
+    return { ok: true, simulated: true };
+  return {
+    ok: false,
+    code: "salary_transfer_not_available",
+    message: "Pagamento de salário via PIX ainda não está disponível: o provedor não oferece transferência a terceiro neste contrato. O valor segue reservado na carteira da empresa.",
   };
 }
 
