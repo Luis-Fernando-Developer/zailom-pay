@@ -5,7 +5,7 @@ import { validateChargeInput } from "../src/charges-core.js";
 import {
   assertRecipientApproved, assertReserveAllowed, assertWithdrawalAllowed,
   buildSplitConfig, buildTransactionPayload, computeRecipientBalance,
-  mapRecipientStatus, mapZ2PayWebhookEvent, salaryExecutionDecision,
+  mapRecipientStatus, mapZ2PayWebhookEvent, normalizeRecipientPixKey, salaryExecutionDecision,
   z2payEnvironmentDecision,
 } from "../src/z2pay-core.js";
 import { getChargeProvider } from "../src/providers/charge-provider.js";
@@ -272,4 +272,19 @@ test("salário a terceiro: z2pay recusa documentada; sandbox simula", () => {
   assert.equal(refused.code, "salary_transfer_not_available");
   assert.equal(salaryExecutionDecision("sandbox", "production").ok, false);
   assert.equal(salaryExecutionDecision("z2pay", "production").ok, false);
+});
+
+test("cadastro: tipo da chave PIX deriva do documento e exige mesmo titular", () => {
+  assert.deepEqual(normalizeRecipientPixKey({
+    document: "12345678909", pixKey: "123.456.789-09", pixKeyType: "cnpj",
+  }), { pixKey: "12345678909", pixKeyType: "cpf" });
+  assert.deepEqual(normalizeRecipientPixKey({
+    document: "12345678000190", pixKey: "12345678000190", pixKeyType: "cpf",
+  }), { pixKey: "12345678000190", pixKeyType: "cnpj" });
+  assert.throws(() => normalizeRecipientPixKey({
+    document: "12345678909", pixKey: "98765432100", pixKeyType: "cpf",
+  }), (e) => e.code === "pix_key_mismatch");
+  assert.deepEqual(normalizeRecipientPixKey({
+    document: "12345678909", pixKey: "Titular@Exemplo.com", pixKeyType: "email",
+  }), { pixKey: "titular@exemplo.com", pixKeyType: "email" });
 });

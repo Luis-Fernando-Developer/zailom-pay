@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { getCurrentUser } from "./auth.js";
 import { authenticateProductApiKey } from "./integrations.js";
 import { z2payRequest } from "./providers/z2pay.js";
-import { mapRecipientStatus, normalizePixKey, pixKeyTypeOf, recipientEnvironmentAllowed } from "./z2pay-core.js";
+import { mapRecipientStatus, normalizeRecipientPixKey, recipientEnvironmentAllowed } from "./z2pay-core.js";
 import { syncRecipientFromProvider } from "./recipients-balance.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -45,6 +46,48 @@ const safeError=e=>({
   message:e.status?"Z2PAY respondeu HTTP "+e.status+".":"Não foi possível confirmar a operação na Z2PAY."
 });
 
+
+const documentHash = document => createHash("sha256").update(document).digest("hex").slice(0, 16);
+
+async function findReusableProviderRecipient(db, document, excludeParticipantId = null) {
+  const result = await db.query(
+    `select r.external_recipient_id, r.onboarding_status, r.kyc_status,
+            r.provider_status, r.pix_key_type, r.pix_key,
+            coalesce(r.contract_signature_required,false) as contract_signature_required
+       from public.zp_participants p
+       join public.zp_provider_recipients r
+         on r.participant_id = p.id and r.provider_code = 'z2pay'
+      where p.tax_id = $1 and r.external_recipient_id is not null
+        and ($2::uuid is null or p.id <> $2)
+      order by (r.kyc_status = 'approved') desc, r.created_at asc
+      limit 1`, [document, excludeParticipantId]);
+  return result.rows[0] ?? null;
+}
+
+async function linkReusableProviderRecipient(db, participantId, reusable) {
+  await db.query(
+    `insert into public.zp_provider_recipients
+       (participant_id,provider_code,external_recipient_id,onboarding_status,
+        kyc_status,provider_status,pix_key_type,pix_key,
+        contract_signature_required,last_synced_at)
+     values($1,'z2pay',$2,$3,$4::public.zp_kyc_status,$5,$6,$7,$8,now())
+     on conflict(participant_id,provider_code) do update set
+       external_recipient_id=excluded.external_recipient_id,
+       onboarding_status=excluded.onboarding_status,
+       kyc_status=excluded.kyc_status,
+       provider_status=excluded.provider_status,
+       pix_key_type=coalesce(zp_provider_recipients.pix_key_type,excluded.pix_key_type),
+       pix_key=coalesce(zp_provider_recipients.pix_key,excluded.pix_key),
+       contract_signature_required=excluded.contract_signature_required,
+       last_synced_at=now(),updated_at=now()`,
+    [participantId, reusable.external_recipient_id, reusable.onboarding_status,
+     reusable.kyc_status, reusable.provider_status, reusable.pix_key_type,
+     reusable.pix_key, reusable.contract_signature_required === true]);
+  await db.query(
+    "update public.zp_participants set kyc_status=$2::public.zp_kyc_status,updated_at=now() where id=$1",
+    [participantId, reusable.kyc_status]);
+}
+
 async function processRecipientOperation(pool,operationId,log){
   const op=await pool.query("select id,idempotency_key,status from public.zp_provider_operations where id=$1 and operation_type='recipient.create'",[operationId]);
   if(!op.rowCount||op.rows[0].status==="succeeded")return;
@@ -55,7 +98,16 @@ async function processRecipientOperation(pool,operationId,log){
   if(document.length===11 && (!p.recipient_name || /\b(empresa|comercio|comércio|industria|indústria|ltda|me|eireli|holding)\b/i.test(p.recipient_name))) {
     throw new Error("Para CPF, informe o nome civil do titular no campo personName.");
   }
+  const lockClient=await pool.connect();
   try{
+    await lockClient.query("select pg_advisory_lock(hashtext($1))",["recipient-participant:"+p.id]);
+    await lockClient.query("select pg_advisory_lock(hashtext($1))",["recipient-document:"+document]);
+    const reusable=await findReusableProviderRecipient(lockClient,document,p.id);
+    if(reusable){
+      await linkReusableProviderRecipient(lockClient,p.id,reusable);
+      await lockClient.query("update public.zp_provider_operations set status='succeeded',external_resource_id=$2,response_payload=$3::jsonb,error_code=null,error_message=null,next_attempt_at=null,completed_at=now(),updated_at=now() where id=$1",[operationId,reusable.external_recipient_id,JSON.stringify({id:reusable.external_recipient_id,reused:true})]);
+      return;
+    }
     const createBody={name:p.recipient_name,email:p.email,document,type:document.length===11?"individual":"company"};
     if(p.phone)createBody.phone=p.phone;
     if(p.pix_key&&p.pix_key_type){createBody.pixKey=p.pix_key;createBody.pixKeyType=p.pix_key_type;}
@@ -78,6 +130,10 @@ async function processRecipientOperation(pool,operationId,log){
     await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,response_payload=$5::jsonb,next_attempt_at=case when $6 then now()+($7::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,JSON.stringify(diagnosticPayload),attempt<12,delay]);
     log?.warn({operationId,code:info.code,status:error.status??null,providerDetails:diagnosticPayload},"Recipient creation will be retried");
     throw error;
+  }finally{
+    await lockClient.query("select pg_advisory_unlock(hashtext($1))",["recipient-document:"+document]).catch(()=>{});
+    await lockClient.query("select pg_advisory_unlock(hashtext($1))",["recipient-participant:"+p.id]).catch(()=>{});
+    lockClient.release();
   }
 }
 
@@ -105,37 +161,123 @@ export async function registerProductRecipientRoutes(app,pool){
     };
     const personName=explicitPersonName??(document.length===11&&displayNameLooksPersonal(displayName)?displayName:null);
     const pixKeyRaw=clean(b.pixKey??b.pix_key,200);
-    const pixKeyTypeRaw=clean(b.pixKeyType??b.pix_key_type,20)?.toLowerCase()??(pixKeyRaw?pixKeyTypeOf(pixKeyRaw):null);
-    const pixKey=pixKeyRaw?normalizePixKey(pixKeyTypeRaw,pixKeyRaw):null;
+    const pixKeyTypeInput=clean(b.pixKeyType??b.pix_key_type,20)?.toLowerCase()??null;
+    if(pixKeyTypeInput&&!["cpf","cnpj","email","phone","random"].includes(pixKeyTypeInput))return reply.code(400).send({error:"pixKeyType inválido. Use cpf, cnpj, email, phone ou random."});
+    let pixKey=null,pixKeyTypeRaw=null;
+    if(pixKeyRaw){
+      try{
+        ({pixKey,pixKeyType:pixKeyTypeRaw}=normalizeRecipientPixKey({document,pixKey:pixKeyRaw,pixKeyType:pixKeyTypeInput}));
+      }catch(error){
+        return reply.code(error.status??400).send({error:error.message,code:error.code??"pix_key_invalid"});
+      }
+    }
     const phone=clean(b.phone,30);
-    if(pixKeyRaw&&!["cpf","cnpj","email","phone","random"].includes(pixKeyTypeRaw))return reply.code(400).send({error:"pixKeyType inválido. Use cpf, cnpj, email, phone ou random."});
     const recipientName=document.length===11?(personName??null):displayName;
     if(!externalId||!displayName||!emailOk(email)||![11,14].includes(document.length))return reply.code(400).send({error:"Informe externalOrganizationId, nome, e-mail e CPF/CNPJ válidos."});
     if(document.length===11&&!personName)return reply.code(400).send({error:"Para recebedor pessoa física (CPF), envie personName com o nome civil completo do titular. displayName/legalName são dados da empresa."});
-    const client=await pool.connect();let participantId,operationId;
+    const client=await pool.connect();let participantId,operationId,reusable=null,documentChanged=false;
     try{
       await client.query("begin");
       await client.query("select pg_advisory_xact_lock(hashtext($1))",[product.code+":"+externalId]);
       const link=await client.query("select organization_id,participant_id from public.zp_product_organization_links where product_id=$1 and external_organization_id=$2 for update",[product.id,externalId]);
-      let organizationId;
       if(link.rowCount){
-        organizationId=link.rows[0].organization_id;participantId=link.rows[0].participant_id;
-        await client.query("update public.zp_organizations set legal_name=coalesce($2,legal_name),trade_name=coalesce($3,trade_name),tax_id=$4,updated_at=now() where id=$1",[organizationId,legalName,tradeName,document]);
-        await client.query("update public.zp_participants set display_name=$2,email=$3,tax_id=$4,external_user_id=$5,participant_type=$6,metadata=coalesce(metadata,'{}'::jsonb)||$7::jsonb,updated_at=now() where id=$1",[participantId,recipientName,email,document,externalUserId,document.length===11?"individual":"company",JSON.stringify({...(personName?{personName}:{}),...(pixKey?{pixKey,pixKeyType:pixKeyTypeRaw}:{}),...(phone?{phone}:{})})]);
+        participantId=link.rows[0].participant_id;
+        await client.query("select pg_advisory_xact_lock(hashtext($1))",["recipient-participant:"+participantId]);
+      }
+      await client.query("select pg_advisory_xact_lock(hashtext($1))",["recipient-document:"+document]);
+      // Um documento = um titular: a organizacao canonica e a que ja
+      // guarda esse CPF/CNPJ, mesmo criada por outro papel (empresa,
+      // socio ou autonomo). Corrigir o documento move o participante
+      // para ela em vez de colidir com o indice unico de tax_id.
+      const canonical=await client.query("select id from public.zp_organizations where tax_id=$1 for update",[document]);
+      let organizationId=canonical.rows[0]?.id??null;
+      const metadata=JSON.stringify({...(personName?{personName}:{}),...(pixKey?{pixKey,pixKeyType:pixKeyTypeRaw}:{}),...(phone?{phone}:{})});
+      if(link.rowCount){
+        const current=(await client.query(
+          `select p.tax_id,p.organization_id,r.external_recipient_id,
+                  coalesce(r.kyc_status,p.kyc_status)::text as kyc_status,r.provider_status
+             from public.zp_participants p
+             left join public.zp_provider_recipients r
+               on r.participant_id=p.id and r.provider_code='z2pay'
+            where p.id=$1 for update of p`,[participantId])).rows[0];
+        documentChanged=digits(current?.tax_id)!==document;
+        if(documentChanged&&current?.external_recipient_id){
+          if(current.kyc_status==="approved"||current.provider_status==="active"){
+            await client.query("rollback");
+            return reply.code(409).send({error:"Este cadastro já foi aprovado com outro CPF/CNPJ. A troca de documento de recebedor aprovado precisa de novo cadastro e nova verificação.",code:"recipient_document_approved"});
+          }
+          // Documento errado antes da aprovacao: desvincula o recebedor
+          // criado com ele e cadastra/reaproveita o do titular correto.
+          await client.query("delete from public.zp_provider_recipients where participant_id=$1 and provider_code='z2pay'",[participantId]);
+          await client.query("update public.zp_participants set kyc_status='pending' where id=$1",[participantId]);
+        }
+        if(!organizationId){
+          const shared=await client.query(
+            `select count(*)::int as participants,
+                    count(distinct tax_id)::int as documents
+               from public.zp_participants where organization_id=$1`,
+            [link.rows[0].organization_id]);
+          if(shared.rows[0].participants<=1&&shared.rows[0].documents<=1){
+            organizationId=link.rows[0].organization_id;
+            await client.query("update public.zp_organizations set tax_id=$2,updated_at=now() where id=$1",[organizationId,document]);
+          }else{
+            const org=await client.query("insert into public.zp_organizations(legal_name,trade_name,tax_id) values($1,$2,$3) returning id",[legalName??displayName,tradeName??displayName,document]);
+            organizationId=org.rows[0].id;
+          }
+        }
+        await client.query("update public.zp_organizations set legal_name=coalesce($2,legal_name),trade_name=coalesce($3,trade_name),updated_at=now() where id=$1",[organizationId,legalName,tradeName]);
+        await client.query("update public.zp_product_organization_links set organization_id=$2,updated_at=now() where product_id=$1 and external_organization_id=$3",[product.id,organizationId,externalId]);
+        await client.query("update public.zp_participants set organization_id=$2,display_name=$3,email=$4,tax_id=$5,external_user_id=$6,participant_type=$7,metadata=coalesce(metadata,'{}'::jsonb)||$8::jsonb,updated_at=now() where id=$1",[participantId,organizationId,recipientName,email,document,externalUserId,document.length===11?"individual":"company",metadata]);
       }else{
-        const existing=await client.query("select id from public.zp_organizations where tax_id=$1 limit 1",[document]);
-        if(existing.rowCount)organizationId=existing.rows[0].id;
-        else{const org=await client.query("insert into public.zp_organizations(legal_name,trade_name,tax_id) values($1,$2,$3) returning id",[legalName??displayName,tradeName??displayName,document]);organizationId=org.rows[0].id;}
-        const part=await client.query("insert into public.zp_participants(organization_id,external_user_id,participant_type,display_name,email,tax_id,metadata) values($1,$2,$3,$4,$5,$6,$7::jsonb) returning id",[organizationId,externalUserId,document.length===11?"individual":"company",recipientName,email,document,JSON.stringify({...(personName?{personName}:{}),...(pixKey?{pixKey,pixKeyType:pixKeyTypeRaw}:{}),...(phone?{phone}:{})})]);
+        if(!organizationId){
+          const org=await client.query("insert into public.zp_organizations(legal_name,trade_name,tax_id) values($1,$2,$3) returning id",[legalName??displayName,tradeName??displayName,document]);
+          organizationId=org.rows[0].id;
+        }
+        const part=await client.query("insert into public.zp_participants(organization_id,external_user_id,participant_type,display_name,email,tax_id,metadata) values($1,$2,$3,$4,$5,$6,$7::jsonb) returning id",[organizationId,externalUserId,document.length===11?"individual":"company",recipientName,email,document,metadata]);
         participantId=part.rows[0].id;
         await client.query("insert into public.zp_product_organization_links(product_id,external_organization_id,organization_id,participant_id) values($1,$2,$3,$4)",[product.id,externalId,organizationId,participantId]);
       }
-      const idempotencyKey="recipient:create:"+product.code+":"+externalId;
-      const op=await client.query("insert into public.zp_provider_operations(provider_code,product_id,organization_id,operation_type,idempotency_key,status,request_payload,next_attempt_at) values('z2pay',$1,$2,'recipient.create',$3,'queued',$4::jsonb,now()) on conflict(provider_code,idempotency_key) do update set request_payload=case when zp_provider_operations.status in ('failed','unknown','queued') then excluded.request_payload else zp_provider_operations.request_payload end,next_attempt_at=case when zp_provider_operations.status in ('failed','unknown') then now() else zp_provider_operations.next_attempt_at end,updated_at=now() returning id,status,external_resource_id",[product.id,organizationId,idempotencyKey,JSON.stringify({participantId})]);
+      // Mesmo titular em outro papel ja tem recebedor na Z2PAY:
+      // reaproveita o vinculo/KYC, mantendo participante e saldo
+      // separados por papel.
+      const own=await client.query("select external_recipient_id from public.zp_provider_recipients where participant_id=$1 and provider_code='z2pay'",[participantId]);
+      if(!own.rows[0]?.external_recipient_id){
+        reusable=await findReusableProviderRecipient(client,document,participantId);
+        if(reusable)await linkReusableProviderRecipient(client,participantId,reusable);
+      }
+      const idempotencyKey="recipient:create:"+product.code+":"+externalId+":"+documentHash(document);
+      const forceQueue=!reusable&&!own.rows[0]?.external_recipient_id;
+      const op=await client.query(
+        `insert into public.zp_provider_operations
+           (provider_code,product_id,organization_id,operation_type,idempotency_key,status,request_payload,external_resource_id,next_attempt_at,completed_at)
+         values('z2pay',$1,$2,'recipient.create',$3,$5,$4::jsonb,$6,case when $5='queued' then now() else null end,case when $5='succeeded' then now() else null end)
+         on conflict(provider_code,idempotency_key) do update set
+           organization_id=excluded.organization_id,
+           request_payload=excluded.request_payload,
+           status=case when $5='succeeded' then 'succeeded'
+                       when $7 and zp_provider_operations.status='succeeded' then 'queued'
+                       when zp_provider_operations.status in ('failed','unknown') then 'queued'
+                       else zp_provider_operations.status end,
+           external_resource_id=case when $5='succeeded' then excluded.external_resource_id
+                                     when $7 then null
+                                     else zp_provider_operations.external_resource_id end,
+           attempts=case when $7 then 0 else zp_provider_operations.attempts end,
+           error_code=case when $5='succeeded' or $7 then null else zp_provider_operations.error_code end,
+           error_message=case when $5='succeeded' or $7 then null else zp_provider_operations.error_message end,
+           next_attempt_at=case when $5='succeeded' then null
+                                when $7 or zp_provider_operations.status in ('failed','unknown') then now()
+                                else zp_provider_operations.next_attempt_at end,
+           completed_at=case when $5='succeeded' then now()
+                             when $7 then null
+                             else zp_provider_operations.completed_at end,
+           updated_at=now()
+         returning id,status,external_resource_id`,
+        [product.id,organizationId,idempotencyKey,JSON.stringify({participantId}),
+         reusable?"succeeded":"queued",reusable?.external_recipient_id??null,forceQueue]);
       operationId=op.rows[0].id;await client.query("commit");
     }catch(error){
-      await client.query("rollback");
-      if(error.code==="23505")return reply.code(409).send({error:"O CPF/CNPJ já está vinculado a outro cadastro. Verifique a empresa antes de tentar novamente."});
+      await client.query("rollback").catch(()=>{});
+      if(error.code==="23505")return reply.code(409).send({error:"Não foi possível vincular este CPF/CNPJ agora. Atualize o status e tente novamente.",code:"recipient_document_conflict"});
       throw error;
     }finally{client.release();}
     let created=false;
@@ -148,7 +290,7 @@ export async function registerProductRecipientRoutes(app,pool){
       if(linkedPix.rowCount&&linkedPix.rows[0].external_recipient_id&&linkedPix.rows[0].pix_key!==pixKey){
         try{
           await z2payRequest({method:"PATCH",path:"/recipients/"+encodeURIComponent(linkedPix.rows[0].external_recipient_id),idempotencyKey:"recipient:pix:"+product.code+":"+participantId+":"+pixKey,body:{pixKeyType:pixKeyTypeRaw,pixKey}});
-          await pool.query("update public.zp_provider_recipients set pix_key_type=$2,pix_key=$3,updated_at=now() where participant_id=$1 and provider_code='z2pay'",[participantId,pixKeyTypeRaw,pixKey]);
+          await pool.query("update public.zp_provider_recipients set pix_key_type=$2,pix_key=$3,updated_at=now() where provider_code='z2pay' and external_recipient_id=(select external_recipient_id from public.zp_provider_recipients where participant_id=$1 and provider_code='z2pay')",[participantId,pixKeyTypeRaw,pixKey]);
         }catch(error){request.log.warn({participantId,code:error.code??"unknown"},"Recipient PIX key update failed");}
       }
     }
@@ -156,10 +298,23 @@ export async function registerProductRecipientRoutes(app,pool){
     return reply.code(created?201:202).send({recipient:{participantId:row.participant_id,externalOrganizationId:externalId,externalRecipientId:row.external_recipient_id,documentType:document.length===11?"individual":"company",onboardingStatus:row.onboarding_status,kycStatus:row.kyc_status,registrationStatus:row.registration_status},retryScheduled:!created,errorCode:row.error_code??null});
   });
 
+
+  async function ensureProviderRecipient(product,id){
+    const linked=await pool.query("select r.external_recipient_id,p.tax_id from public.zp_product_organization_links l join public.zp_participants p on p.id=l.participant_id left join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
+    if(!linked.rowCount)return null;
+    if(linked.rows[0].external_recipient_id)return linked.rows[0].external_recipient_id;
+    const document=digits(linked.rows[0].tax_id);
+    if(![11,14].includes(document.length))return null;
+    const reusable=await findReusableProviderRecipient(pool,document,id);
+    if(!reusable)return null;
+    await linkReusableProviderRecipient(pool,id,reusable);
+    return reusable.external_recipient_id;
+  }
+
   app.get("/api/v1/recipients/:participantId",async(request,reply)=>{
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:read");if(!product)return;
     const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
-    const result=await pool.query("select p.id as participant_id,p.participant_type::text as document_type,l.external_organization_id,r.external_recipient_id,coalesce(r.onboarding_status,'pending') onboarding_status,coalesce(r.kyc_status,'pending') kyc_status,r.provider_status,coalesce(r.contract_signature_required,false) contract_signature_required,r.pix_key_type,(r.pix_key is not null) pix_key_registered,r.last_synced_at,o.status registration_status,o.error_code from public.zp_product_organization_links l join public.zp_participants p on p.id=l.participant_id left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay' left join public.zp_provider_operations o on o.idempotency_key='recipient:create:'||$3||':'||l.external_organization_id where l.product_id=$1 and p.id=$2",[product.id,id,product.code]);
+    const result=await pool.query("select p.id as participant_id,p.participant_type::text as document_type,l.external_organization_id,r.external_recipient_id,coalesce(r.onboarding_status,'pending') onboarding_status,coalesce(r.kyc_status,'pending') kyc_status,r.provider_status,coalesce(r.contract_signature_required,false) contract_signature_required,r.pix_key_type,(r.pix_key is not null) pix_key_registered,r.last_synced_at,o.status registration_status,o.error_code from public.zp_product_organization_links l join public.zp_participants p on p.id=l.participant_id left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay' left join lateral (select status,error_code from public.zp_provider_operations where operation_type='recipient.create' and request_payload->>'participantId'=p.id::text order by updated_at desc limit 1) o on true where l.product_id=$1 and p.id=$2",[product.id,id]);
     if(!result.rowCount)return reply.code(404).send({error:"Recebedor não encontrado para este produto."});
     return {recipient:result.rows[0]};
   });
@@ -168,10 +323,10 @@ export async function registerProductRecipientRoutes(app,pool){
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
     if(!recipientEnvironmentAllowed(product.environment,process.env))return reply.code(409).send({error:"Link KYC indisponível neste ambiente."});
     const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
-    const linked=await pool.query("select r.external_recipient_id from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
-    if(!linked.rowCount)return reply.code(409).send({error:"O recebedor ainda está aguardando cadastro na Z2PAY."});
+    const externalRecipientId=await ensureProviderRecipient(product,id);
+    if(!externalRecipientId)return reply.code(409).send({error:"O cadastro ainda não foi criado na Z2PAY. Confira os dados do titular e atualize o cadastro antes de abrir a verificação.",code:"recipient_not_created"});
     try{
-      const response=await z2payRequest({method:"POST",path:"/recipients/"+encodeURIComponent(linked.rows[0].external_recipient_id)+"/kyc-link",idempotencyKey:"recipient:kyc-link:"+product.code+":"+id+":"+Date.now()});
+      const response=await z2payRequest({method:"POST",path:"/recipients/"+encodeURIComponent(externalRecipientId)+"/kyc-link",idempotencyKey:"recipient:kyc-link:"+product.code+":"+id+":"+Date.now()});
       const data=response.data?.data??response.data,url=data?.kycUrl,expiresAt=data?.expiresAt;
       if(typeof url!=="string"||!url.startsWith("https://")||typeof expiresAt!=="string"||Number.isNaN(Date.parse(expiresAt)))throw new Error("Resposta da Z2PAY não contém link KYC válido.");
       return {kycUrl:url,expiresAt,ephemeral:true};
@@ -182,8 +337,9 @@ export async function registerProductRecipientRoutes(app,pool){
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
     if(!recipientEnvironmentAllowed(product.environment,process.env))return reply.code(409).send({error:"Sincronização de recebedor indisponível neste ambiente."});
     const id=request.params.participantId;if(!UUID_RE.test(id))return reply.code(400).send({error:"Identificador inválido."});
+    await ensureProviderRecipient(product,id);
     const linked=await pool.query("select r.id,r.external_recipient_id,r.kyc_status,p.metadata->>'kycSimulation' as kyc_simulation from public.zp_product_organization_links l join public.zp_provider_recipients r on r.participant_id=l.participant_id and r.provider_code='z2pay' join public.zp_participants p on p.id=l.participant_id where l.product_id=$1 and l.participant_id=$2",[product.id,id]);
-    if(!linked.rowCount)return reply.code(409).send({error:"Recebedor ainda não vinculado à Z2PAY."});
+    if(!linked.rowCount)return reply.code(409).send({error:"Cadastro ainda não criado na Z2PAY. Confira os dados do titular e atualize o cadastro.",code:"recipient_not_created"});
     if(product.environment==="sandbox"&&linked.rows[0].kyc_simulation==="true")return {synced:true,simulation:true,providerStatus:null,mappedStatus:linked.rows[0].kyc_status};
     try{
       const synced=await syncRecipientFromProvider(pool,id,linked.rows[0].external_recipient_id);

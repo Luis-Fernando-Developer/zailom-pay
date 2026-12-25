@@ -62,8 +62,8 @@ export async function processZ2PayEvent(pool, event, log) {
        action.kycStatus ?? null, action.contractSignatureRequired ?? null]);
     if (updated.rowCount && action.kycStatus)
       await pool.query(
-        "update public.zp_participants set kyc_status = $2::public.zp_kyc_status, updated_at = now() where id = $1",
-        [updated.rows[0].participant_id, action.kycStatus]);
+        "update public.zp_participants set kyc_status = $2::public.zp_kyc_status, updated_at = now() where id = any($1::uuid[])",
+        [updated.rows.map(row=>row.participant_id), action.kycStatus]);
     return { processed: true, changed: updated.rowCount > 0 };
   }
   if (action.kind === "withdrawal") {

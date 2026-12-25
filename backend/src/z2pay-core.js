@@ -402,3 +402,31 @@ export function assertWithdrawalAllowed({
   }
   return { pixKeyType: type, pixKey: normalized };
 }
+
+/**
+ * Normaliza a chave PIX do cadastro pelo documento do titular.
+ * Chave CPF/CNPJ tem o tipo derivado dos dígitos (seleção errada na
+ * tela não pode mandar CPF como CNPJ) e precisa ser o próprio
+ * documento: saque é só para o mesmo titular.
+ */
+export function normalizeRecipientPixKey({ document, pixKey, pixKeyType }) {
+  if (typeof pixKey !== "string" || !pixKey.trim()) return { pixKey: null, pixKeyType: null };
+  const holder = String(document ?? "").replace(/\D/g, "");
+  const raw = pixKey.trim();
+  const digitsOnly = raw.replace(/\D/g, "");
+  const selected = typeof pixKeyType === "string" ? pixKeyType.trim().toLowerCase() : "";
+  const looksDocument = [11, 14].includes(digitsOnly.length) && /^[\d.\-/ ]+$/.test(raw);
+  if (looksDocument || ["cpf", "cnpj"].includes(selected)) {
+    if (![11, 14].includes(digitsOnly.length))
+      throw new ChargeError(
+        "Chave PIX CPF/CNPJ inválida: informe 11 dígitos (CPF) ou 14 dígitos (CNPJ).",
+        400, "pix_key_invalid");
+    if (digitsOnly !== holder)
+      throw new ChargeError(
+        "A chave PIX CPF/CNPJ precisa ser o documento do titular cadastrado.",
+        422, "pix_key_mismatch");
+    return { pixKey: digitsOnly, pixKeyType: digitsOnly.length === 11 ? "cpf" : "cnpj" };
+  }
+  const type = selected || pixKeyTypeOf(raw);
+  return { pixKey: normalizePixKey(type, raw), pixKeyType: type };
+}

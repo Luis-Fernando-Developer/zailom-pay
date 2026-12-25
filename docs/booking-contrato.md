@@ -46,7 +46,15 @@ com mensagem clara para o cliente final.
   `POST /api/v1/recipients/{participantId}/kyc-link` (link efêmero,
   nunca persistido), `POST /api/v1/recipients/{participantId}/sync`.
   `company_account_id`/`autonomous_account_id` da cobrança são o
-  `participantId` (ou o `rec_...`) do recebedor.
+  `participantId` (ou o `rec_...`) do recebedor. Mesmo CPF/CNPJ em
+  papéis diferentes (empresa no CPF do dono, sócio, autônomo)
+  reaproveita organização, recebedor Z2PAY e KYC do titular, mantendo
+  participante/saldo separados por papel. Corrigir documento errado
+  antes da aprovação move o participante para a organização do
+  documento correto e reaproveita/cria o recebedor dele; documento de
+  recebedor já aprovado não é trocado silenciosamente. Chave PIX
+  CPF/CNPJ tem tipo derivado dos dígitos e precisa ser o documento
+  do titular.
 - Saldo/saque (escopos `recipients:read`, `payouts:write/read`):
   `GET /api/v1/recipients/{participantId}/balance`,
   `POST /api/v1/recipients/{participantId}/withdrawals`

@@ -80,14 +80,18 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
             pix_key_type = coalesce($5, pix_key_type),
             pix_key = coalesce($6, pix_key),
             last_synced_at = now(), updated_at = now()
-      where participant_id = $1 and provider_code = 'z2pay'`,
+      where provider_code = 'z2pay' and external_recipient_id = $7`,
     [participantId, providerStatus, kycStatus, contractRequired,
      typeof data?.pixKeyType === "string" ? data.pixKeyType : null,
-     typeof data?.pixKey === "string" ? data.pixKey : null]);
+     typeof data?.pixKey === "string" ? data.pixKey : null, externalRecipientId]);
   if (kycStatus)
     await pool.query(
-      "update public.zp_participants set kyc_status = $2::public.zp_kyc_status, updated_at = now() where id = $1",
-      [participantId, kycStatus]);
+      `update public.zp_participants p
+          set kyc_status = $2::public.zp_kyc_status, updated_at = now()
+        where p.id in (
+          select participant_id from public.zp_provider_recipients
+           where provider_code = 'z2pay' and external_recipient_id = $1)`,
+      [externalRecipientId, kycStatus]);
   return { providerStatus, kycStatus, contractSignatureRequired: contractRequired, data };
 }
 
