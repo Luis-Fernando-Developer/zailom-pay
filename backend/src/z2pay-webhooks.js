@@ -57,22 +57,22 @@ export async function processZ2PayEvent(pool, event, log) {
       ? "under_review" : action.kycStatus ?? null;
     const updated = await pool.query(
       `update public.zp_provider_recipients
-          set provider_status = coalesce($2, provider_status),
-              onboarding_status = coalesce($3, onboarding_status),
+          set provider_status = coalesce($2::text, provider_status),
+              onboarding_status = coalesce($3::text, onboarding_status),
               kyc_status = coalesce($3::public.zp_kyc_status, kyc_status),
-              kyc_verified_at = case when $5 then now()
-                                     when $3 is not null then null
+              kyc_verified_at = case when $5::boolean then now()
+                                     when $3::text is not null then null
                                      else kyc_verified_at end,
-              kyc_verification_source = case when $5 then 'z2pay_webhook'
-                                             when $3 is not null then null
+              kyc_verification_source = case when $5::boolean then 'z2pay_webhook'
+                                             when $3::text is not null then null
                                              else kyc_verification_source end,
-              kyc_environment = case when $5 then $6
-                                     when $3 is not null then null
+              kyc_environment = case when $5::boolean then $6::text
+                                     when $3::text is not null then null
                                      else kyc_environment end,
               recipient_data_locked_at = coalesce(recipient_data_locked_at, now()),
-              contract_signature_required = coalesce($4, contract_signature_required),
+              contract_signature_required = coalesce($4::boolean, contract_signature_required),
               last_synced_at = now(), updated_at = now()
-        where provider_code = 'z2pay' and external_recipient_id = $1
+        where provider_code = 'z2pay' and external_recipient_id = $1::text
         returning participant_id`,
       [action.externalRecipientId, action.providerStatus ?? null,
        kycStatus, action.contractSignatureRequired ?? null,
@@ -87,7 +87,7 @@ export async function processZ2PayEvent(pool, event, log) {
     const updated = await pool.query(
       `update public.zp_payout_requests
           set status = $2::public.zp_payout_status,
-              paid_at = case when $2 = 'paid' then coalesce(paid_at, now()) else paid_at end,
+              paid_at = case when $2::text = 'paid' then coalesce(paid_at, now()) else paid_at end,
               failure_code = case when $2 = 'failed' then coalesce(failure_code, $3) else failure_code end,
               processed_at = now(), updated_at = now()
         where provider_code = 'z2pay' and external_payout_id = $1

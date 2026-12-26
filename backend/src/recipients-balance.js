@@ -108,26 +108,28 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
   const contractRequired = typeof data?.contract?.signatureRequired === "boolean"
     ? data.contract.signatureRequired : null;
   await pool.query(
+    // Casts explícitos: $1 sem uso e $2 como text+enum geravam 42P18
+    // (indeterminate datatype) e derrubavam o sync com 502.
     `update public.zp_provider_recipients
-        set provider_status = coalesce($2, provider_status),
-            onboarding_status = coalesce($3, onboarding_status),
-            kyc_status = coalesce($3::public.zp_kyc_status, kyc_status),
-            kyc_verified_at = case when $8 then now()
-                                   when $3 is not null then null
+        set provider_status = coalesce($1::text, provider_status),
+            onboarding_status = coalesce($2::text, onboarding_status),
+            kyc_status = coalesce($2::public.zp_kyc_status, kyc_status),
+            kyc_verified_at = case when $7::boolean then now()
+                                   when $2::text is not null then null
                                    else kyc_verified_at end,
-            kyc_verification_source = case when $8 then 'z2pay_sync'
-                                           when $3 is not null then null
+            kyc_verification_source = case when $7::boolean then 'z2pay_sync'
+                                           when $2::text is not null then null
                                            else kyc_verification_source end,
-            kyc_environment = case when $8 then $9
-                                   when $3 is not null then null
+            kyc_environment = case when $7::boolean then $8::text
+                                   when $2::text is not null then null
                                    else kyc_environment end,
             recipient_data_locked_at = coalesce(recipient_data_locked_at, now()),
-            contract_signature_required = coalesce($4, contract_signature_required),
-            pix_key_type = coalesce($5, pix_key_type),
-            pix_key = coalesce($6, pix_key),
+            contract_signature_required = coalesce($3::boolean, contract_signature_required),
+            pix_key_type = coalesce($4::text, pix_key_type),
+            pix_key = coalesce($5::text, pix_key),
             last_synced_at = now(), updated_at = now()
-      where provider_code = 'z2pay' and external_recipient_id = $7`,
-    [participantId, providerStatus, kycStatus, contractRequired,
+      where provider_code = 'z2pay' and external_recipient_id = $6::text`,
+    [providerStatus, kycStatus, contractRequired,
      typeof data?.pixKeyType === "string" ? data.pixKeyType : null,
      typeof data?.pixKey === "string" ? data.pixKey : null, externalRecipientId,
      proven, environment]);

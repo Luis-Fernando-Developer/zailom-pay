@@ -200,7 +200,7 @@ async function processRecipientOperation(pool,operationId,log){
       providerMessage: sanitizeProviderText(providerMessage(error)),
       details: sanitizeProviderDetails(error.details ?? null)
     };
-    await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,response_payload=$5::jsonb,next_attempt_at=case when $6 then now()+($7::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,JSON.stringify(diagnosticPayload),attempt<12,delay]);
+    await pool.query("update public.zp_provider_operations set status=$2,error_code=$3,error_message=$4,response_payload=$5::jsonb,next_attempt_at=case when $6::boolean then now()+($7::text||' minutes')::interval else null end,updated_at=now() where id=$1",[operationId,error.status?"failed":"unknown",info.code,info.message,JSON.stringify(diagnosticPayload),attempt<12,delay]);
     log?.warn({operationId,code:info.code,status:error.status??null,providerDetails:diagnosticPayload},"Recipient creation will be retried");
     throw error;
   }finally{

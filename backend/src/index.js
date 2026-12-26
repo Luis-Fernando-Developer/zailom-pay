@@ -25,7 +25,12 @@ import { registerRecipientBalanceRoutes } from "./recipients-balance.js";
 
 const { Pool } = pg;
 const app = Fastify({
-  logger: true,
+  // Log JSON de uma linha com hora ISO e nível por nome (legível no Portainer).
+  logger: {
+    level: process.env.LOG_LEVEL ?? "info",
+    timestamp: () => `,"time":"${new Date().toISOString()}"`,
+    formatters: { level: (label) => ({ level: label }) },
+  },
   trustProxy: process.env.TRUST_PROXY === "true",
   bodyLimit: 1024 * 1024,
 });
