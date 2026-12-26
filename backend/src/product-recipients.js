@@ -55,6 +55,8 @@ export function providerSyncError(error, action = "sync") {
     return { http: 503, code: "z2pay_not_configured", message: "A integração com a Z2PAY está desligada ou sem configuração no servidor do Zailom Pay (Z2PAY_ENABLED, Z2PAY_API_KEY e Z2PAY_API_BASE_URL). Confira a stack do Pay e tente novamente." };
   if (status === 401 || status === 403)
     return { http: 502, code: "z2pay_auth_failed", message: "A Z2PAY recusou a credencial configurada no Zailom Pay (HTTP " + status + "). Confira Z2PAY_API_KEY e se ela é do mesmo ambiente da Z2PAY_API_BASE_URL (sandbox com sandbox, produção com produção)." };
+  if (code === "Z2PAY_KYC_LINK_INVALID_RESPONSE")
+    return { http: 502, code: "z2pay_kyc_link_failed", message: "A Z2PAY respondeu sem um link de verificação válido. Tente novamente; se persistir, confira o log do container do Pay." };
   if (status === 404)
     return { http: 409, code: "recipient_not_found_at_provider", message: "Este recebedor não existe na Z2PAY neste ambiente (pode ter sido criado em outro ambiente ou nunca criado). Atualize o cadastro para criar o recebedor neste ambiente e abrir a verificação." };
   return { http: 502, code: action === "kyc_link" ? "z2pay_kyc_link_failed" : "z2pay_sync_failed", message: status ? "A Z2PAY respondeu HTTP " + status + " ao " + (action === "kyc_link" ? "gerar o link de verificação" : "sincronizar o status") + ". Tente novamente em instantes; se persistir, confira o log do container do Pay." : "Não foi possível falar com a Z2PAY agora (rede ou tempo esgotado). Tente novamente em instantes." };
@@ -144,11 +146,14 @@ async function generateKycLink(productCode, participantId, externalRecipientId) 
     idempotencyKey: "recipient:kyc-link:" + productCode + ":" + participantId + ":" + Date.now(),
   });
   const data = response.data?.data ?? response.data;
-  const url = data?.kycUrl, expiresAt = data?.expiresAt;
-  if (typeof url !== "string" || !url.startsWith("https://") ||
-      typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt)))
-    throw new Error("Resposta da Z2PAY não contém link KYC válido.");
-  return { kycUrl: url, kycUrlExpiresAt: expiresAt };
+  const url = data?.kycUrl ?? data?.kyc_url ?? data?.url ?? data?.link;
+  const expiresAt = data?.expiresAt ?? data?.expires_at ?? null;
+  if (typeof url !== "string" || !url.startsWith("https://")) {
+    const error = new Error("Resposta da Z2PAY não contém link KYC válido.");
+    error.code = "Z2PAY_KYC_LINK_INVALID_RESPONSE";
+    throw error;
+  }
+  return { kycUrl: url, kycUrlExpiresAt: typeof expiresAt === "string" && !Number.isNaN(Date.parse(expiresAt)) ? expiresAt : null };
 }
 
 async function processRecipientOperation(pool,operationId,log){
@@ -397,7 +402,7 @@ export async function registerProductRecipientRoutes(app,pool){
     let kycLink=null,kycLinkError=null;
     if(row.external_recipient_id&&!kycApproved){
       try{kycLink=await generateKycLink(product.code,participantId,row.external_recipient_id);}
-      catch(error){kycLinkError={code:error.code??"kyc_link_unavailable",message:"Não foi possível gerar o link de verificação agora. Atualize o cadastro para receber um novo link."};}
+      catch(error){kycLinkError={code:providerSyncError(error,"kyc_link").code,message:providerSyncError(error,"kyc_link").message};}
     }
     return reply.code(created?201:202).send({
       recipient:{participantId:row.participant_id,externalOrganizationId:externalId,externalRecipientId:row.external_recipient_id,documentType:document.length===11?"individual":"company",onboardingStatus:row.onboarding_status,kycStatus:row.kyc_status,providerStatus:row.provider_status??null,kycApproved,...kycApprovalView(recipientProofOf(row),product.environment),kycVerifiedAt:row.kyc_verified_at??null,kycVerificationSource:row.kyc_verification_source??null,kycEnvironment:row.kyc_environment??null,recipientDataLocked:Boolean(row.recipient_data_locked_at),reusedSameHolder:Boolean(reusable),registrationStatus:row.registration_status,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkRequired:Boolean(row.external_recipient_id&&!kycApproved)},
@@ -462,7 +467,7 @@ export async function registerProductRecipientRoutes(app,pool){
       let kycLink=null,kycLinkError=null;
       if(!kycApproved){
         try{kycLink=await generateKycLink(product.code,linked.participant_id,linked.external_recipient_id);}
-        catch(error){kycLinkError={code:error.code??"kyc_link_unavailable",message:"Não foi possível gerar o link de verificação agora."};}
+        catch(error){kycLinkError={code:providerSyncError(error,"kyc_link").code,message:providerSyncError(error,"kyc_link").message};}
       }
       const view={kycApproved,kycProof:kycApproved,kycEnvironment:synced.kycEnvironment??null,environment:product.environment,testApproval:kycApproved&&product.environment==="sandbox",simulation:false,kycLinkRequired:Boolean(!kycApproved)};return {synced:true,providerStatus:synced.providerStatus,mappedStatus:synced.kycStatus,...view,recipient:{participantId:linked.participant_id,externalRecipientId:linked.external_recipient_id,kycStatus:synced.kycStatus,...view,kycUrl:kycLink?.kycUrl??null},contractSignatureRequired:synced.contractSignatureRequired,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkError};
     }catch(error){const mapped=providerSyncError(error,"sync");request.log?.error({code:error.code??"unknown",status:error.status??null},"recipient sync provider failed");return reply.code(mapped.http).send({error:mapped.message,code:mapped.code});}
