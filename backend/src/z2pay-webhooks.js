@@ -11,7 +11,7 @@
 // eventos não processados.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
-import { mapZ2PayWebhookEvent } from "./z2pay-core.js";
+import { mapZ2PayWebhookEvent, z2payProofEnvironment } from "./z2pay-core.js";
 import { transitionCharge } from "./charges.js";
 
 function verifySignature(rawBody, signature, secret) {
@@ -49,21 +49,38 @@ export async function processZ2PayEvent(pool, event, log) {
     }
   }
   if (action.kind === "recipient") {
+    // Aprovação só com prova no payload (active + análise encerrada)
+    // e ambiente Z2PAY coerente; sem prova, "approved" nunca grava.
+    const environment = z2payProofEnvironment(process.env);
+    const proven = action.kycProof === true && environment !== null;
+    const kycStatus = action.kycStatus === "approved" && !proven
+      ? "under_review" : action.kycStatus ?? null;
     const updated = await pool.query(
       `update public.zp_provider_recipients
           set provider_status = coalesce($2, provider_status),
               onboarding_status = coalesce($3, onboarding_status),
               kyc_status = coalesce($3::public.zp_kyc_status, kyc_status),
+              kyc_verified_at = case when $5 then now()
+                                     when $3 is not null then null
+                                     else kyc_verified_at end,
+              kyc_verification_source = case when $5 then 'z2pay_webhook'
+                                             when $3 is not null then null
+                                             else kyc_verification_source end,
+              kyc_environment = case when $5 then $6
+                                     when $3 is not null then null
+                                     else kyc_environment end,
+              recipient_data_locked_at = coalesce(recipient_data_locked_at, now()),
               contract_signature_required = coalesce($4, contract_signature_required),
               last_synced_at = now(), updated_at = now()
         where provider_code = 'z2pay' and external_recipient_id = $1
         returning participant_id`,
       [action.externalRecipientId, action.providerStatus ?? null,
-       action.kycStatus ?? null, action.contractSignatureRequired ?? null]);
-    if (updated.rowCount && action.kycStatus)
+       kycStatus, action.contractSignatureRequired ?? null,
+       proven, environment]);
+    if (updated.rowCount && kycStatus)
       await pool.query(
         "update public.zp_participants set kyc_status = $2::public.zp_kyc_status, updated_at = now() where id = any($1::uuid[])",
-        [updated.rows.map(row=>row.participant_id), action.kycStatus]);
+        [updated.rows.map(row=>row.participant_id), kycStatus]);
     return { processed: true, changed: updated.rowCount > 0 };
   }
   if (action.kind === "withdrawal") {

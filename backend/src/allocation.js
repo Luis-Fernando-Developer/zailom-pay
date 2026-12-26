@@ -1,4 +1,5 @@
 import { getCurrentUser } from "./auth.js";
+import { isRecipientKycApproved } from "./z2pay-core.js";
 
 const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const products=new Set(["booking","flow","orbit","other"]);
@@ -256,18 +257,18 @@ export async function registerAllocationRoutes(app,pool){
         join public.zp_products p on p.id=r.product_id where r.id=$1 for update`,[ruleId]);
       if(!rule.rowCount){await client.query("rollback");return reply.code(404).send({error:"Regra não encontrada."})}
       if(rule.rows[0].status==="active"){await client.query("rollback");return reply.code(409).send({error:"Esta regra já está ativa."})}
-      const recipients=await client.query(`select i.participant_id,p.display_name,r.external_recipient_id,r.onboarding_status,r.kyc_status
+      const recipients=await client.query(`select i.participant_id,p.display_name,r.external_recipient_id,r.onboarding_status,r.kyc_status,r.provider_status,r.kyc_verified_at,r.kyc_verification_source,r.kyc_environment
         from public.zp_allocation_rule_items i
         join public.zp_participants p on p.id=i.participant_id
         left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay'
         where i.rule_id=$1
         union all
-        select p.id,p.display_name,r.external_recipient_id,r.onboarding_status,r.kyc_status
+        select p.id,p.display_name,r.external_recipient_id,r.onboarding_status,r.kyc_status,r.provider_status,r.kyc_verified_at,r.kyc_verification_source,r.kyc_environment
         from public.zp_participants p
         left join public.zp_provider_recipients r on r.participant_id=p.id and r.provider_code='z2pay'
         where p.id=$2`,[ruleId,rule.rows[0].residual_participant_id??"00000000-0000-0000-0000-000000000000"]);
       if(!recipients.rowCount){await client.query("rollback");return reply.code(409).send({error:"A regra precisa ter pelo menos um recebedor."})}
-      const notReady=recipients.rows.filter(r=>!r.external_recipient_id||r.onboarding_status!=="approved"||r.kyc_status!=="approved");
+      const notReady=recipients.rows.filter(r=>!isRecipientKycApproved({externalRecipientId:r.external_recipient_id,providerStatus:r.provider_status,kycStatus:r.kyc_status,kycVerifiedAt:r.kyc_verified_at,kycVerificationSource:r.kyc_verification_source,kycEnvironment:r.kyc_environment}));
       if(notReady.length){await client.query("rollback");return reply.code(409).send({error:"Todos os participantes precisam estar vinculados e aprovados na Z2PAY antes de ativar a regra.",participants:notReady.map(r=>({id:r.participant_id,name:r.display_name,onboardingStatus:r.onboarding_status??"not_started",kycStatus:r.kyc_status??"not_started"}))})}
       const active=await client.query("select id from public.zp_allocation_rules where product_id=$1 and organization_id is not distinct from $2::uuid and regexp_replace(event_type,'-v[0-9]+$','')=regexp_replace($3,'-v[0-9]+$','') and status='active' and id<>$4",[rule.rows[0].product_id,rule.rows[0].organization_id,rule.rows[0].event_type,ruleId]);
       if(active.rowCount){await client.query("rollback");return reply.code(409).send({error:"Já existe uma regra ativa para este produto e operação. Desative a atual antes de ativar outra versão."})}

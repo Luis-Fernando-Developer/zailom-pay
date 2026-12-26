@@ -21,27 +21,69 @@
 //   Idempotency-Key suportado.
 import { ChargeError } from "./charges-core.js";
 
-/** Status do vínculo Z2PAY -> kyc_status interno (zp_kyc_status). */
+/**
+ * Status do vínculo Z2PAY -> kyc_status interno (zp_kyc_status).
+ * Só o vocabulário oficial da Z2PAY conta: "active" é o único estado
+ * aprovado. Sinônimos genéricos ("approved", "verified", "completed")
+ * de outro provedor/manual/sandbox simulado NUNCA aprovam um recebedor
+ * real — devolvem null (sem mudança) em vez de "approved".
+ */
 export function mapRecipientStatus(value) {
-  const s = String(value ?? "").toLowerCase();
-  if (["active", "approved", "verified", "completed"].includes(s)) return "approved";
-  if (["refused", "rejected", "denied"].includes(s)) return "rejected";
-  if (["awaiting_liveness", "action_required", "pending_documents",
-       "needs_action", "documents_required"].includes(s)) return "action_required";
-  if (["under_review", "in_review", "processing", "analysis"].includes(s)) return "under_review";
-  if (["suspended", "blocked"].includes(s)) return "suspended";
-  if (["pending", "created", "waiting", "new"].includes(s)) return "pending";
+  const s = String(value ?? "").trim().toLowerCase();
+  if (s === "active") return "approved";
+  if (s === "refused") return "rejected";
+  if (s === "awaiting_liveness") return "action_required";
+  if (["pending", "new"].includes(s)) return "pending";
   return null;
 }
 
-/** Sem KYC aprovado (status active) não é destino de split nem saca. */
-export function assertRecipientApproved(recipient, beneficiaryType) {
+export const KYC_PROOF_SOURCES = new Set(["z2pay_webhook", "z2pay_sync"]);
+
+/**
+ * Prova de KYC: aprovado só quando webhook assinado ou sincronização
+ * (GET /recipients/:id) da Z2PAY provou status "active" — com fonte,
+ * data e ambiente registrados. Aprovação manual, de painel, de
+ * provedor genérico ou simulada em sandbox não tem prova e não vale
+ * para dinheiro real; prova de sandbox só vale em produto sandbox
+ * (e vice-versa).
+ */
+export function isRecipientKycApproved(recipient, productEnvironment = null) {
+  if (!recipient?.externalRecipientId) return false;
+  if (recipient.providerStatus !== "active") return false;
+  if (recipient.kycStatus !== "approved") return false;
+  if (!KYC_PROOF_SOURCES.has(recipient.kycVerificationSource)) return false;
+  if (!recipient.kycVerifiedAt) return false;
+  if (!["sandbox", "production"].includes(recipient.kycEnvironment)) return false;
+  if (productEnvironment && recipient.kycEnvironment !== productEnvironment)
+    return false;
+  return true;
+}
+
+/**
+ * A resposta da Z2PAY prova aprovação? Exige status active, rodada de
+ * análise encerrada (analysisComplete !== false) e nenhuma pendência
+ * bloqueante aberta. Sem isso é só "em análise", nunca aprovado.
+ */
+export function recipientApprovalProven(data) {
+  if (!data || typeof data !== "object") return false;
+  if (String(data.status ?? "").trim().toLowerCase() !== "active") return false;
+  if (data.analysisComplete === false) return false;
+  const pendencies = Array.isArray(data.pendencies) ? data.pendencies : [];
+  if (pendencies.some((item) =>
+    item?.severity === "blocking" && item?.status !== "resolved")) return false;
+  const blocking = data.pendenciesSummary?.blocking;
+  if (Number.isInteger(blocking) && blocking > 0) return false;
+  return true;
+}
+
+/** Sem KYC aprovado com prova Z2PAY não é destino de split nem saca. */
+export function assertRecipientApproved(recipient, beneficiaryType, productEnvironment = null) {
   const label = beneficiaryType === "autonomous" ? "O profissional" : "A empresa";
   if (!recipient?.externalRecipientId)
     throw new ChargeError(
       `${label} ainda não concluiu o cadastro de recebedor. Pagamento online indisponível no momento.`,
       422, "recipient_not_onboarded");
-  if (recipient.providerStatus !== "active" && recipient.kycStatus !== "approved")
+  if (!isRecipientKycApproved(recipient, productEnvironment))
     throw new ChargeError(
       `${label} ainda não teve o cadastro aprovado (KYC) para receber pagamentos. Pagamento online indisponível no momento.`,
       422, "recipient_kyc_not_approved");
@@ -68,6 +110,20 @@ export function z2payEnvironmentDecision(productEnvironment, env = {}) {
       ? { ok: true, environment: "production" }
       : { ok: false, code: "charge_provider_not_ready" };
   return { ok: false, code: "charge_provider_not_ready" };
+}
+
+/**
+ * Ambiente que uma prova Z2PAY pode carimbar: só quando o ambiente
+ * declarado e o host da API combinam (sandbox x produção). Mistura
+ * não prova nada — devolve null e o KYC não aprova.
+ */
+export function z2payProofEnvironment(env = {}) {
+  const z2payEnv = (env.Z2PAY_ENVIRONMENT ?? "").trim().toLowerCase();
+  let host = null;
+  try { host = new URL(env.Z2PAY_API_BASE_URL ?? "").hostname; } catch { host = null; }
+  if (z2payEnv === "sandbox" && host === "api.sandbox.z2pay.com") return "sandbox";
+  if (z2payEnv === "production" && host === "api.z2pay.com") return "production";
+  return null;
 }
 
 /** Onboarding de recebedor segue a mesma trava de ambiente. */
@@ -245,16 +301,30 @@ export function mapZ2PayWebhookEvent(event) {
       return { kind: "recipient", externalRecipientId, contractSignatureRequired: false };
     if (type === "recipient.contract_requested")
       return { kind: "recipient", externalRecipientId, contractSignatureRequired: true };
-    if (type === "recipient.approved")
-      return { kind: "recipient", externalRecipientId, providerStatus: "active", kycStatus: "approved" };
+    if (type === "recipient.approved") {
+      // Só aprova se o payload prova active/documentação encerrada;
+      // evento aprovado com status divergente ou análise aberta não
+      // vira KYC aprovado (fica em análise até o sync provar).
+      const proven = recipientApprovalProven(
+        data.status === undefined ? { ...data, status: "active" } : data);
+      return proven
+        ? { kind: "recipient", externalRecipientId, providerStatus: "active",
+            kycStatus: "approved", kycProof: true }
+        : { kind: "recipient", externalRecipientId,
+            providerStatus: typeof data.status === "string" ? data.status : "pending",
+            kycStatus: "under_review", kycProof: false };
+    }
     if (type === "recipient.refused")
-      return { kind: "recipient", externalRecipientId, providerStatus: "refused", kycStatus: "rejected" };
+      return { kind: "recipient", externalRecipientId, providerStatus: "refused", kycStatus: "rejected", kycProof: false };
     const providerStatus = typeof data.status === "string" ? data.status : null;
+    const proven = recipientApprovalProven(data);
     return {
       kind: "recipient",
       externalRecipientId,
       providerStatus,
-      kycStatus: mapRecipientStatus(providerStatus),
+      kycStatus: providerStatus === "active" && !proven
+        ? "under_review" : mapRecipientStatus(providerStatus),
+      kycProof: proven,
       contractSignatureRequired:
         typeof data.contract?.signatureRequired === "boolean"
           ? data.contract.signatureRequired : undefined,
@@ -310,8 +380,8 @@ export function computeRecipientBalance({
 }
 
 /** Reserva (ex.: salário) só sobre saldo disponível não reservado. */
-export function assertReserveAllowed({ kycStatus, amountMinor, availableMinor }) {
-  if (kycStatus !== "approved")
+export function assertReserveAllowed({ kycApproved, amountMinor, availableMinor }) {
+  if (kycApproved !== true)
     throw new ChargeError(
       "Cadastro ainda não aprovado (KYC): a carteira só opera depois da aprovação.",
       422, "recipient_kyc_not_approved");
@@ -369,10 +439,10 @@ export function pixKeyTypeOf(key) {
  * titular passa (e-mail/telefone/aleatória não provam titularidade).
  */
 export function assertWithdrawalAllowed({
-  kycStatus, amountMinor, availableMinor, pixKey, pixKeyType,
+  kycApproved, amountMinor, availableMinor, pixKey, pixKeyType,
   registeredPixKey, registeredPixKeyType, holderDocument,
 }) {
-  if (kycStatus !== "approved")
+  if (kycApproved !== true)
     throw new ChargeError(
       "Cadastro ainda não aprovado (KYC): o saque só é liberado depois da aprovação.",
       422, "recipient_kyc_not_approved");
@@ -429,4 +499,38 @@ export function normalizeRecipientPixKey({ document, pixKey, pixKeyType }) {
   }
   const type = selected || pixKeyTypeOf(raw);
   return { pixKey: normalizePixKey(type, raw), pixKeyType: type };
+}
+
+/**
+ * Campos do recebedor travados depois do envio à Z2PAY/aprovação.
+ * Compara valores normalizados (só nomes de campo voltam — nenhum
+ * dado pessoal entra em erro/auditoria). Mudança só via suporte/admin
+ * auditado; reenvio com os mesmos valores é idempotente.
+ */
+export const RECIPIENT_LOCKED_FIELDS = [
+  "document", "recipientName", "email", "phone", "pixKey", "pixKeyType",
+];
+export function changedRecipientFields(current = {}, next = {}) {
+  const norm = (field, value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const text = String(value).trim();
+    if (field === "document" || field === "phone") return text.replace(/\D/g, "") || null;
+    if (field === "email" || field === "pixKeyType") return text.toLowerCase();
+    if (field === "pixKey") {
+      const digits = text.replace(/\D/g, "");
+      return /^[0-9.\-/ ]+$/.test(text) && [11, 14].includes(digits.length)
+        ? digits : text.toLowerCase();
+    }
+    return text.replace(/\s+/g, " ").toLowerCase();
+  };
+  return RECIPIENT_LOCKED_FIELDS.filter((field) =>
+    next[field] !== undefined && norm(field, current[field]) !== norm(field, next[field]));
+}
+
+/** Motivo específico do saldo (nunca erro genérico para o Booking). */
+export function recipientBalanceStatus(recipient, productEnvironment = null) {
+  if (!recipient?.externalRecipientId) return "recipient_not_onboarded";
+  if (!isRecipientKycApproved(recipient, productEnvironment))
+    return "recipient_kyc_not_approved";
+  return "ok";
 }

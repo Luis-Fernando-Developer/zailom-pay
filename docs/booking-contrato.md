@@ -45,14 +45,30 @@ com mensagem clara para o cliente final.
   `provider_status`, contrato, chave cadastrada),
   `POST /api/v1/recipients/{participantId}/kyc-link` (link efêmero,
   nunca persistido), `POST /api/v1/recipients/{participantId}/sync`.
+  **Link KYC automático**: criar/atualizar (`POST /api/v1/recipients`)
+  e sincronizar já devolvem `kycUrl` + `kycUrlExpiresAt` (também em
+  `recipient.kycUrl`) quando ainda não aprovado — o Booking apresenta
+  esse link ao titular, sem etapa manual de gerar link. Se a geração
+  falhar, vem `kycLinkError {code,message}` específico e o cadastro
+  continua válido; atualizar de novo gera outro link.
   `company_account_id`/`autonomous_account_id` da cobrança são o
   `participantId` (ou o `rec_...`) do recebedor. Mesmo CPF/CNPJ em
   papéis diferentes (empresa no CPF do dono, sócio, autônomo)
-  reaproveita organização, recebedor Z2PAY e KYC do titular, mantendo
-  participante/saldo separados por papel. Corrigir documento errado
-  antes da aprovação move o participante para a organização do
-  documento correto e reaproveita/cria o recebedor dele; documento de
-  recebedor já aprovado não é trocado silenciosamente. Chave PIX
+  reaproveita organização, recebedor Z2PAY e KYC do titular **no mesmo
+  ambiente**, mantendo participante/saldo separados por papel
+  (`reusedSameHolder: true`). **KYC aprovado só com prova**: webhook
+  assinado ou sync da Z2PAY provando `status:"active"` com análise
+  encerrada e sem pendência bloqueante, registrado em
+  `kycApproved`/`kycVerifiedAt`/`kycVerificationSource`
+  (`z2pay_webhook`|`z2pay_sync`)/`kycEnvironment`. Aprovação manual,
+  de painel, de provedor genérico ou simulada em sandbox nunca aprova
+  recebedor real; prova de sandbox não vale em produção (nem o
+  contrário). **Dados travados**: depois do envio à Z2PAY/aprovação,
+  documento, nome do titular, e-mail, telefone e chave PIX não mudam
+  pelo produto — reenvio igual é idempotente, mudança retorna
+  `409 recipient_data_locked` com `fields` (só nomes de campo);
+  alteração só via suporte/admin auditado (`supportReason`), que
+  invalida a prova até novo sync. Chave PIX
   CPF/CNPJ tem tipo derivado dos dígitos e precisa ser o documento
   do titular.
 - Saldo/saque (escopos `recipients:read`, `payouts:write/read`):
@@ -60,8 +76,17 @@ com mensagem clara para o cliente final.
   `POST /api/v1/recipients/{participantId}/withdrawals`
   (`Idempotency-Key` obrigatório; `{amount, pix_key, pix_key_type?}`),
   `GET .../withdrawals`, `POST .../withdrawals/{id}/cancel`.
-  Travas: KYC aprovado, saldo disponível **não reservado** e chave PIX
-  do mesmo titular.
+  Travas: KYC aprovado **com prova no ambiente do produto**, saldo
+  disponível **não reservado** e chave PIX do mesmo titular. O
+  `{participantId}` do saldo/saque/reserva aceita também `rec_...` ou
+  `externalOrganizationId` do produto. **Saldo nunca é erro genérico**:
+  recebedor sem cadastro/KYC aprovado retorna `200` com valores
+  zerados e `balance_status`
+  (`recipient_not_onboarded`|`recipient_kyc_not_approved`) +
+  `balance_message`; identificador desconhecido é
+  `404 recipient_not_found`; falha da carteira Z2PAY vem em
+  `provider_balance_error {code,message}` mantendo o saldo interno;
+  falha interna é `503 balance_unavailable`.
 - **Modelo carteira** (Luis, 2026-12-23): PIX só no saque/transferência;
   o saldo fica na carteira da empresa/autônomo (divisões pagas).
   Funcionário fixo **não tem carteira**: o salário sai da carteira da
@@ -88,9 +113,9 @@ com mensagem clara para o cliente final.
 
 A divisão é congelada na criação em `zp_charge_split_entries`
 (uma linha por beneficiário com parte > 0: `pending → paid → reversed`).
-Migrações `015_booking_charges` e
-`016_z2pay_recipients_balance_withdrawals`, aplicadas automaticamente
-na inicialização da API — basta o redeploy da stack.
+Migrações `015`–`019` (a `019_kyc_proof_recipient_lock` rebaixa
+aprovado sem prova, trava dados e cria a auditoria), aplicadas
+automaticamente na inicialização da API — basta o redeploy da stack.
 
 ## Webhook para o Booking
 

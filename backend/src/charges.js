@@ -188,7 +188,8 @@ async function resolveChargeRecipients(pool, product, input, providerCode) {
     if (!accountId) return null;
     const result = await pool.query(
       `select p.id as participant_id, r.external_recipient_id, r.provider_status,
-              coalesce(r.kyc_status, p.kyc_status)::text as kyc_status
+              coalesce(r.kyc_status, p.kyc_status)::text as kyc_status,
+              r.kyc_verified_at, r.kyc_verification_source, r.kyc_environment
          from public.zp_product_organization_links l
          join public.zp_participants p on p.id = l.participant_id
          left join public.zp_provider_recipients r
@@ -204,6 +205,10 @@ async function resolveChargeRecipients(pool, product, input, providerCode) {
       externalRecipientId: row.external_recipient_id,
       providerStatus: row.provider_status,
       kycStatus: row.kyc_status,
+      kycVerifiedAt: row.kyc_verified_at ?? null,
+      kycVerificationSource: row.kyc_verification_source ?? null,
+      kycEnvironment: row.kyc_environment ?? null,
+      productEnvironment: product.environment,
     };
     if (providerCode === "z2pay" && recipient.externalRecipientId) {
       const synced = await syncRecipientFromProvider(
@@ -213,6 +218,10 @@ async function resolveChargeRecipients(pool, product, input, providerCode) {
           503, "charge_provider_not_ready"); });
       recipient.providerStatus = synced.providerStatus ?? recipient.providerStatus;
       recipient.kycStatus = synced.kycStatus ?? recipient.kycStatus;
+      // Prova fresca do sync: sem ela, approved antigo/manual não vale.
+      recipient.kycVerifiedAt = synced.kycProof ? new Date() : null;
+      recipient.kycVerificationSource = synced.kycProof ? "z2pay_sync" : null;
+      recipient.kycEnvironment = synced.kycProof ? synced.kycEnvironment : null;
     }
     return recipient;
   };

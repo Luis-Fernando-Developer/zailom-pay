@@ -74,7 +74,7 @@ function z2payProvider(env, deps) {
     async createCharge({ chargeId, input, recipients }) {
       const slices = [];
       if (input.splitMinor.company > 0) {
-        assertRecipientApproved(recipients?.company, "company");
+        assertRecipientApproved(recipients?.company, "company", recipients?.company?.productEnvironment ?? null);
         slices.push({
           beneficiaryType: "company",
           participantId: recipients.company.participantId ?? null,
@@ -83,7 +83,7 @@ function z2payProvider(env, deps) {
         });
       }
       if (input.splitMinor.autonomous > 0) {
-        assertRecipientApproved(recipients?.autonomous, "autonomous");
+        assertRecipientApproved(recipients?.autonomous, "autonomous", recipients?.autonomous?.productEnvironment ?? null);
         slices.push({
           beneficiaryType: "autonomous",
           participantId: recipients.autonomous.participantId ?? null,

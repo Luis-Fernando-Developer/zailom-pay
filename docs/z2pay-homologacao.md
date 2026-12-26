@@ -102,7 +102,7 @@ Escopos da chave de produto do Booking: `payments:write`,
 ## Roteiro sandbox exato
 
 1. Redeploy da stack do Pay; conferir `GET /health` (migrations
-   `016`/`017` aplicam no start).
+   `016`–`019` aplicam no start).
 2. Variáveis de sandbox acima na stack; redeploy.
 3. Painel do Pay → Integrações → chave do produto **booking**,
    ambiente **sandbox**, escopos acima. Configurar no Booking
@@ -114,9 +114,10 @@ Escopos da chave de produto do Booking: `payments:write`,
 5. Criar recebedor da empresa de teste:
    `POST /api/v1/recipients` com `externalOrganizationId`, nome,
    e-mail, CPF/CNPJ, `personName` se CPF, `pixKey`/`pixKeyType` do
-   titular. Guardar o `participantId` retornado.
-6. Gerar link KYC (`POST /api/v1/recipients/:participantId/kyc-link`),
-   concluir o cadastro no formulário (documentos de teste do sandbox
+   titular. Guardar o `participantId` e o `kycUrl` retornados — o
+   link KYC já vem automático na resposta, sem gerar à mão.
+6. Abrir o `kycUrl` retornado e concluir o cadastro no formulário
+   (documentos de teste do sandbox
    disparam aprovação/recusa determinística) e aguardar
    `recipient.approved` ou sincronizar
    (`POST /api/v1/recipients/:participantId/sync`) até

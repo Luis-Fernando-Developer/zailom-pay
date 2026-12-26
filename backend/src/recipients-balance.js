@@ -29,7 +29,8 @@ import { authenticateProductApiKey } from "./integrations.js";
 import { ChargeError, fromMinor, toMinor } from "./charges-core.js";
 import {
   assertReserveAllowed, assertWithdrawalAllowed, computeRecipientBalance,
-  mapRecipientStatus, normalizePixKey, pixKeyTypeOf,
+  isRecipientKycApproved, mapRecipientStatus, normalizePixKey, pixKeyTypeOf,
+  recipientApprovalProven, recipientBalanceStatus, z2payProofEnvironment,
   recipientEnvironmentAllowed, salaryExecutionDecision,
   z2payEnvironmentDecision,
 } from "./z2pay-core.js";
@@ -44,23 +45,55 @@ function sendError(reply, error) {
   throw error;
 }
 
+const RECIPIENT_PROOF_COLUMNS = `
+  r.kyc_verified_at, r.kyc_verification_source, r.kyc_environment,
+  r.recipient_data_locked_at, r.last_synced_at`;
+
+export function recipientProofOf(row) {
+  if (!row) return null;
+  return {
+    externalRecipientId: row.external_recipient_id ?? null,
+    providerStatus: row.provider_status ?? null,
+    kycStatus: row.kyc_status ?? null,
+    kycVerifiedAt: row.kyc_verified_at ?? null,
+    kycVerificationSource: row.kyc_verification_source ?? null,
+    kycEnvironment: row.kyc_environment ?? null,
+  };
+}
+
+/**
+ * Resolve o recebedor do produto por participantId, externalRecipientId
+ * (rec_...) ou externalOrganizationId — o Booking nem sempre tem o
+ * participantId em mãos (empresa/sócio do mesmo titular) e isso não
+ * pode virar erro genérico de saldo.
+ */
 export async function findProductRecipient(pool, product, participantId) {
   const result = await pool.query(
     `select p.id as participant_id, p.display_name, p.tax_id,
             coalesce(r.kyc_status, p.kyc_status)::text as kyc_status,
             r.external_recipient_id, r.provider_status,
             coalesce(r.contract_signature_required, false) as contract_signature_required,
-            r.pix_key_type, r.pix_key, l.external_organization_id
+            r.pix_key_type, r.pix_key, l.external_organization_id,
+            ${RECIPIENT_PROOF_COLUMNS}
        from public.zp_product_organization_links l
        join public.zp_participants p on p.id = l.participant_id
        left join public.zp_provider_recipients r
          on r.participant_id = p.id and r.provider_code = 'z2pay'
-      where l.product_id = $1 and p.id = $2`,
-    [product.id, participantId]);
+      where l.product_id = $1
+        and (p.id::text = $2 or r.external_recipient_id = $2
+             or l.external_organization_id = $2)
+      order by (p.id::text = $2) desc, (r.external_recipient_id = $2) desc
+      limit 1`,
+    [product.id, String(participantId)]);
   return result.rows[0] ?? null;
 }
 
-/** Atualiza KYC/contrato/chave a partir de GET /recipients/:id. */
+/**
+ * Atualiza KYC/contrato/chave a partir de GET /recipients/:id.
+ * Aprova só com prova: status active + análise encerrada + sem
+ * pendência bloqueante, no ambiente Z2PAY configurado (validado pelo
+ * host). Qualquer outro desfecho limpa a prova anterior.
+ */
 export async function syncRecipientFromProvider(pool, participantId, externalRecipientId) {
   const response = await z2payRequest({
     method: "GET",
@@ -68,7 +101,10 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
   });
   const data = response.data?.data ?? response.data;
   const providerStatus = typeof data?.status === "string" ? data.status : null;
-  const kycStatus = mapRecipientStatus(providerStatus);
+  const environment = z2payProofEnvironment(process.env);
+  const proven = recipientApprovalProven(data) && environment !== null;
+  const kycStatus = providerStatus === "active" && !proven
+    ? "under_review" : mapRecipientStatus(providerStatus);
   const contractRequired = typeof data?.contract?.signatureRequired === "boolean"
     ? data.contract.signatureRequired : null;
   await pool.query(
@@ -76,6 +112,16 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
         set provider_status = coalesce($2, provider_status),
             onboarding_status = coalesce($3, onboarding_status),
             kyc_status = coalesce($3::public.zp_kyc_status, kyc_status),
+            kyc_verified_at = case when $8 then now()
+                                   when $3 is not null then null
+                                   else kyc_verified_at end,
+            kyc_verification_source = case when $8 then 'z2pay_sync'
+                                           when $3 is not null then null
+                                           else kyc_verification_source end,
+            kyc_environment = case when $8 then $9
+                                   when $3 is not null then null
+                                   else kyc_environment end,
+            recipient_data_locked_at = coalesce(recipient_data_locked_at, now()),
             contract_signature_required = coalesce($4, contract_signature_required),
             pix_key_type = coalesce($5, pix_key_type),
             pix_key = coalesce($6, pix_key),
@@ -83,7 +129,8 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
       where provider_code = 'z2pay' and external_recipient_id = $7`,
     [participantId, providerStatus, kycStatus, contractRequired,
      typeof data?.pixKeyType === "string" ? data.pixKeyType : null,
-     typeof data?.pixKey === "string" ? data.pixKey : null, externalRecipientId]);
+     typeof data?.pixKey === "string" ? data.pixKey : null, externalRecipientId,
+     proven, environment]);
   if (kycStatus)
     await pool.query(
       `update public.zp_participants p
@@ -92,7 +139,7 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
           select participant_id from public.zp_provider_recipients
            where provider_code = 'z2pay' and external_recipient_id = $1)`,
       [externalRecipientId, kycStatus]);
-  return { providerStatus, kycStatus, contractSignatureRequired: contractRequired, data };
+  return { providerStatus, kycStatus, kycProof: proven, kycEnvironment: environment, contractSignatureRequired: contractRequired, data };
 }
 
 async function internalBalance(client, participantId, environment) {
@@ -153,15 +200,61 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     if (!product) return;
     try {
       const id = request.params.participantId;
-      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      // Aceita participantId, rec_... ou externalOrganizationId.
       const recipient = await findProductRecipient(pool, product, id);
-      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
-      const balance = await internalBalance(pool, id, product.environment);
+      if (!recipient)
+        throw new ChargeError(
+          "Recebedor não encontrado para este produto. Confira o identificador enviado pelo Booking.",
+          404, "recipient_not_found");
+      // rec_... do mesmo titular pode ser compartilhado por papéis
+      // (empresa/sócio) com saldos separados: não adivinhar o papel.
+      if (typeof id === "string" && id.startsWith("rec_")) {
+        const shared = await pool.query(
+          `select count(*)::int as total
+             from public.zp_product_organization_links l
+             join public.zp_provider_recipients r
+               on r.participant_id = l.participant_id and r.provider_code = 'z2pay'
+            where l.product_id = $1 and r.external_recipient_id = $2`,
+          [product.id, id]);
+        if (shared.rows[0].total > 1)
+          throw new ChargeError(
+            "Este recebedor é compartilhado por mais de um papel do mesmo titular. Consulte o saldo pelo participantId ou externalOrganizationId do papel.",
+            409, "recipient_ambiguous_use_participant_id");
+      }
+      const participantId = recipient.participant_id;
+      // Prova vencida/ausente: tenta sincronizar antes de responder
+      // zerado, para aprovação recém-concluída não parecer pendente.
+      if (recipient.external_recipient_id &&
+          recipientBalanceStatus(recipientProofOf(recipient), product.environment) !== "ok" &&
+          recipientEnvironmentAllowed(product.environment, process.env) &&
+          (!recipient.last_synced_at ||
+           Date.now() - new Date(recipient.last_synced_at).getTime() > 60000)) {
+        await syncRecipientFromProvider(pool, participantId, recipient.external_recipient_id)
+          .catch(() => null);
+        const refreshed = await findProductRecipient(pool, product, participantId);
+        if (refreshed) Object.assign(recipient, refreshed);
+      }
+      const balance = await internalBalance(pool, participantId, product.environment);
+      const proof = recipientProofOf(recipient);
+      const balanceStatus = recipientBalanceStatus(proof, product.environment);
       const result = {
-        participant_id: id,
+        participant_id: participantId,
+        external_organization_id: recipient.external_organization_id,
         external_recipient_id: recipient.external_recipient_id,
         kyc_status: recipient.kyc_status,
         provider_status: recipient.provider_status,
+        kyc_approved: balanceStatus === "ok",
+        kyc_verified_at: recipient.kyc_verified_at ?? null,
+        kyc_verification_source: recipient.kyc_verification_source ?? null,
+        kyc_environment: recipient.kyc_environment ?? null,
+        recipient_data_locked: Boolean(recipient.recipient_data_locked_at),
+        // Sem cadastro/KYC o saldo é zero com motivo específico —
+        // nunca erro genérico derrubando a tela do Booking.
+        balance_status: balanceStatus,
+        balance_message: balanceStatus === "ok" ? null
+          : balanceStatus === "recipient_not_onboarded"
+            ? "Cadastro de recebedor ainda não concluído; saldo zerado até a aprovação (KYC)."
+            : "Cadastro ainda não aprovado (KYC) na Z2PAY; saldo zerado para saque até a aprovação.",
         contract_signature_required: recipient.contract_signature_required,
         currency: "BRL",
         available: fromMinor(balance.availableMinor),
@@ -171,6 +264,7 @@ export async function registerRecipientBalanceRoutes(app, pool) {
         pending_split: fromMinor(balance.pendingSplitMinor),
         withdrawn: fromMinor(balance.withdrawnMinor),
         provider_balance: null,
+        provider_balance_error: null,
       };
       // Carteira na Z2PAY: quanto a liquidação já liberou p/ sacar.
       if ((process.env.ZAILOM_PAY_CHARGE_PROVIDER ?? "sandbox") === "z2pay" &&
@@ -190,13 +284,25 @@ export async function registerRecipientBalanceRoutes(app, pool) {
             withdrawable: fromMinor(brl.withdrawableBalance ?? 0),
             retained: fromMinor(brl.retainedBalance ?? 0),
           };
+          else result.provider_balance_error = {
+            code: "provider_balance_not_found",
+            message: "A Z2PAY não retornou carteira BRL para este recebedor; o saldo interno acima continua válido.",
+          };
         } catch (error) {
-          result.provider_balance_error = error.code ?? "Z2PAY_REQUEST_FAILED";
+          result.provider_balance_error = {
+            code: error.code ?? "provider_balance_unavailable",
+            message: "Saldo da carteira na Z2PAY indisponível agora; o saldo interno acima continua válido.",
+          };
         }
       }
       return result;
     } catch (error) {
-      return sendError(reply, error);
+      if (error instanceof ChargeError) return sendError(reply, error);
+      request.log?.error({ err: error }, "Recipient balance failed");
+      return reply.code(503).send({ error: {
+        code: "balance_unavailable",
+        message: "Saldo temporariamente indisponível. Tente novamente em instantes.",
+      }});
     }
   });
 
@@ -204,8 +310,7 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
     if (!product) return;
     try {
-      const id = request.params.participantId;
-      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      let id = request.params.participantId;
       const body = request.body ?? {};
       const amountMinor = toMinor(body.amount);
       const pixKey = typeof body.pix_key === "string" ? body.pix_key : null;
@@ -228,6 +333,7 @@ export async function registerRecipientBalanceRoutes(app, pool) {
 
       let recipient = await findProductRecipient(pool, product, id);
       if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      id = recipient.participant_id;
 
       const providerMode = (process.env.ZAILOM_PAY_CHARGE_PROVIDER ?? "sandbox").trim().toLowerCase();
       if (providerMode === "z2pay") {
@@ -255,7 +361,8 @@ export async function registerRecipientBalanceRoutes(app, pool) {
         await client.query("select pg_advisory_xact_lock(hashtext($1))", [`withdrawal:${id}:${product.environment}`]);
         const balance = await internalBalance(client, id, product.environment);
         const checked = assertWithdrawalAllowed({
-          kycStatus: recipient.kyc_status,
+          kycApproved: isRecipientKycApproved(
+            recipientProofOf(recipient), product.environment),
           amountMinor,
           availableMinor: balance.availableMinor,
           pixKey, pixKeyType,
@@ -358,10 +465,10 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:read", "contract");
     if (!product) return;
     try {
-      const id = request.params.participantId;
-      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      let id = request.params.participantId;
       const recipient = await findProductRecipient(pool, product, id);
       if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      id = recipient.participant_id;
       const result = await pool.query(
         `select ${WITHDRAWAL_COLUMNS} from public.zp_payout_requests
           where participant_id = $1 and product_id = $2 and environment = $3
@@ -378,9 +485,12 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
     if (!product) return;
     try {
-      const { participantId, withdrawalId } = request.params;
-      if (!UUID_RE.test(participantId) || !UUID_RE.test(withdrawalId))
+      const { participantId: participantRef, withdrawalId } = request.params;
+      if (!UUID_RE.test(withdrawalId))
         throw new ChargeError("Saque não encontrado.", 404, "withdrawal_not_found");
+      const recipient = await findProductRecipient(pool, product, participantRef);
+      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      const participantId = recipient.participant_id;
       const found = await pool.query(
         `select ${WITHDRAWAL_COLUMNS} from public.zp_payout_requests
           where id = $1 and participant_id = $2 and product_id = $3`,
@@ -438,8 +548,7 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
     if (!product) return;
     try {
-      const id = request.params.participantId;
-      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      let id = request.params.participantId;
       const body = request.body ?? {};
       const amountMinor = toMinor(body.amount);
       const purpose = body.purpose === "salary" ? "salary" : "other";
@@ -481,15 +590,24 @@ export async function registerRecipientBalanceRoutes(app, pool) {
           throw new ChargeError("Esta chave de idempotência já foi usada com dados diferentes.", 409, "idempotency_conflict");
         return reply.code(200).send(publicReserve(existing.rows[0]));
       }
-      const recipient = await findProductRecipient(pool, product, id);
+      let recipient = await findProductRecipient(pool, product, id);
       if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      id = recipient.participant_id;
+      if (recipient.external_recipient_id &&
+          recipientEnvironmentAllowed(product.environment, process.env)) {
+        await syncRecipientFromProvider(pool, id, recipient.external_recipient_id)
+          .catch(() => null);
+        recipient = await findProductRecipient(pool, product, id) ?? recipient;
+      }
       const client = await pool.connect();
       try {
         await client.query("begin");
         await client.query("select pg_advisory_xact_lock(hashtext($1))", [`withdrawal:${id}:${product.environment}`]);
         const balance = await internalBalance(client, id, product.environment);
         assertReserveAllowed({
-          kycStatus: recipient.kyc_status, amountMinor,
+          kycApproved: isRecipientKycApproved(
+            recipientProofOf(recipient), product.environment),
+          amountMinor,
           availableMinor: balance.availableMinor,
         });
         const inserted = await client.query(
@@ -527,10 +645,10 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:read", "contract");
     if (!product) return;
     try {
-      const id = request.params.participantId;
-      if (!UUID_RE.test(id)) throw new ChargeError("Recebedor não encontrado.", 404, "recipient_not_found");
+      let id = request.params.participantId;
       const recipient = await findProductRecipient(pool, product, id);
       if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      id = recipient.participant_id;
       const result = await pool.query(
         `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves
           where participant_id = $1 and product_id = $2 and environment = $3
@@ -546,9 +664,12 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
     if (!product) return;
     try {
-      const { participantId, reserveId } = request.params;
-      if (!UUID_RE.test(participantId) || !UUID_RE.test(reserveId))
+      const { participantId: participantRef, reserveId } = request.params;
+      if (!UUID_RE.test(reserveId))
         throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+      const recipient = await findProductRecipient(pool, product, participantRef);
+      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      const participantId = recipient.participant_id;
       const done = await pool.query(
         `update public.zp_recipient_reserves
             set status = 'released', execution_status = 'released',
@@ -577,9 +698,12 @@ export async function registerRecipientBalanceRoutes(app, pool) {
     const product = await authenticateProductApiKey(pool, request, reply, "payouts:write", "contract");
     if (!product) return;
     try {
-      const { participantId, reserveId } = request.params;
-      if (!UUID_RE.test(participantId) || !UUID_RE.test(reserveId))
+      const { participantId: participantRef, reserveId } = request.params;
+      if (!UUID_RE.test(reserveId))
         throw new ChargeError("Reserva não encontrada.", 404, "reserve_not_found");
+      const recipient = await findProductRecipient(pool, product, participantRef);
+      if (!recipient) throw new ChargeError("Recebedor não encontrado para este produto.", 404, "recipient_not_found");
+      const participantId = recipient.participant_id;
       const found = await pool.query(
         `select ${RESERVE_COLUMNS} from public.zp_recipient_reserves
           where id = $1 and participant_id = $2 and product_id = $3`,

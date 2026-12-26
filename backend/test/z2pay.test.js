@@ -34,8 +34,14 @@ test("KYC: só active/aprovado é destino de split", () => {
   assert.throws(
     () => assertRecipientApproved(null, "autonomous"),
     (e) => e.code === "recipient_not_onboarded");
+  // Active+approved gravados à mão, sem prova, não aprovam.
+  assert.throws(() =>
+    assertRecipientApproved({ externalRecipientId: "rec_x", providerStatus: "active", kycStatus: "approved" }, "company"),
+    (e) => e.code === "recipient_kyc_not_approved");
   assert.doesNotThrow(() =>
-    assertRecipientApproved({ externalRecipientId: "rec_x", providerStatus: "active", kycStatus: "approved" }, "company"));
+    assertRecipientApproved({ externalRecipientId: "rec_x", providerStatus: "active", kycStatus: "approved",
+      kycVerifiedAt: new Date(), kycVerificationSource: "z2pay_sync",
+      kycEnvironment: "sandbox" }, "company", "sandbox"));
 });
 
 test("split fixed em centavos: owner sempre, um liable, processingFee", () => {
@@ -125,14 +131,14 @@ test("saldo: divisões pagas menos saques vivos; estorno pode negativar", () => 
 
 test("saque: trava sem KYC, sem saldo e chave de outro titular", () => {
   const base = {
-    kycStatus: "approved", amountMinor: 1000, availableMinor: 3000,
+    kycApproved: true, amountMinor: 1000, availableMinor: 3000,
     pixKey: "empresa@example.com", pixKeyType: "email",
     registeredPixKey: "empresa@example.com", registeredPixKeyType: "email",
     holderDocument: "11222333000181",
   };
   assert.deepEqual(assertWithdrawalAllowed(base),
     { pixKeyType: "email", pixKey: "empresa@example.com" });
-  assert.throws(() => assertWithdrawalAllowed({ ...base, kycStatus: "pending" }),
+  assert.throws(() => assertWithdrawalAllowed({ ...base, kycApproved: false }),
     (e) => e.code === "recipient_kyc_not_approved");
   assert.throws(() => assertWithdrawalAllowed({ ...base, amountMinor: 3001 }),
     (e) => e.code === "insufficient_balance");
@@ -160,7 +166,7 @@ test("webhook mapping: transação, recebedor e saque", () => {
   }).providerChargeId, "txn_1");
   assert.deepEqual(mapZ2PayWebhookEvent({
     type: "recipient.approved", data: { id: "rec_1", status: "active" },
-  }), { kind: "recipient", externalRecipientId: "rec_1", providerStatus: "active", kycStatus: "approved" });
+  }), { kind: "recipient", externalRecipientId: "rec_1", providerStatus: "active", kycStatus: "approved", kycProof: true });
   assert.equal(mapZ2PayWebhookEvent({
     type: "recipient.contract_signed", data: { id: "rec_1" },
   }).contractSignatureRequired, false);
@@ -201,8 +207,8 @@ test("provider z2pay: owner + transação com split; estorno idempotente", async
   const created = await provider.createCharge({
     chargeId: "chg-1", input: input(),
     recipients: {
-      company: { participantId: "p1", externalRecipientId: "rec_company", providerStatus: "active", kycStatus: "approved" },
-      autonomous: { participantId: "p2", externalRecipientId: "rec_auto", providerStatus: "active", kycStatus: "approved" },
+      company: { participantId: "p1", externalRecipientId: "rec_company", providerStatus: "active", kycStatus: "approved", kycVerifiedAt: new Date(), kycVerificationSource: "z2pay_webhook", kycEnvironment: "sandbox", productEnvironment: "sandbox" },
+      autonomous: { participantId: "p2", externalRecipientId: "rec_auto", providerStatus: "active", kycStatus: "approved", kycVerifiedAt: new Date(), kycVerificationSource: "z2pay_webhook", kycEnvironment: "sandbox", productEnvironment: "sandbox" },
     },
   });
   assert.equal(created.providerChargeId, "txn_1");
@@ -229,7 +235,7 @@ test("provider z2pay recusa split p/ recebedor sem KYC aprovado", async () => {
       chargeId: "chg-1", input: input(),
       recipients: {
         company: { participantId: "p1", externalRecipientId: "rec_company", providerStatus: "pending", kycStatus: "pending" },
-        autonomous: { participantId: "p2", externalRecipientId: "rec_auto", providerStatus: "active", kycStatus: "approved" },
+        autonomous: { participantId: "p2", externalRecipientId: "rec_auto", providerStatus: "active", kycStatus: "approved", kycVerifiedAt: new Date(), kycVerificationSource: "z2pay_webhook", kycEnvironment: "sandbox", productEnvironment: "sandbox" },
       },
     }),
     (e) => e.code === "recipient_kyc_not_approved");
@@ -250,17 +256,17 @@ test("carteira: reserva de salário sai do disponível; saque só do não reserv
   assert.equal(balance.availableMinor, 25000);
   // Saque acima do disponível não reservado é recusado mesmo cabendo no bruto.
   assert.throws(() => assertWithdrawalAllowed({
-    kycStatus: "approved", amountMinor: 25001,
+    kycApproved: true, amountMinor: 25001,
     availableMinor: balance.availableMinor,
     pixKey: "empresa@example.com", pixKeyType: "email",
     registeredPixKey: "empresa@example.com", registeredPixKeyType: "email",
     holderDocument: "11222333000181",
   }), (e) => e.code === "insufficient_balance");
   assert.throws(() => assertReserveAllowed({
-    kycStatus: "approved", amountMinor: 25001, availableMinor: balance.availableMinor,
+    kycApproved: true, amountMinor: 25001, availableMinor: balance.availableMinor,
   }), (e) => e.code === "insufficient_balance");
   assert.throws(() => assertReserveAllowed({
-    kycStatus: "pending", amountMinor: 100, availableMinor: balance.availableMinor,
+    kycApproved: false, amountMinor: 100, availableMinor: balance.availableMinor,
   }), (e) => e.code === "recipient_kyc_not_approved");
 });
 

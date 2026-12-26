@@ -90,9 +90,9 @@ Todas as rotas abaixo exigem sessão autenticada. Escritas no ledger exigem perf
 - `PATCH /api/v1/admin/organizations/:id` — atualiza dados e status da empresa.
 - `GET /api/v1/admin/participants` — lista participantes; aceita `q`, `organizationId`, `status` e `kycStatus`.
 - `POST /api/v1/admin/participants` — cadastra participante vinculado opcionalmente a uma empresa.
-- `PATCH /api/v1/admin/participants/:id` — atualiza dados, status e etapa de KYC.
+- `PATCH /api/v1/admin/participants/:id` — atualiza dados/status. KYC não é editável (`kycStatus` → `400 kyc_status_readonly`); dado de recebedor enviado/aprovado só muda com `supportReason` auditado.
 - `GET /api/v1/admin/provider-recipients` — lista vínculos de beneficiários nos provedores.
-- `PUT /api/v1/admin/participants/:id/provider-recipient` — registra ou atualiza o identificador externo e os estados de onboarding/KYC do participante no provedor.
+- `PUT /api/v1/admin/participants/:id/provider-recipient` — correção de suporte do ID externo (com `supportReason`, auditada, volta pendente). Status de KYC/onboarding, link KYC e titularidade não são editáveis à mão.
 - `GET /api/v1/admin/ledger/transactions` — consulta lançamentos contabilizados.
 - `POST /api/v1/admin/ledger/transactions` — registra uma transação contábil balanceada.
 
@@ -105,7 +105,7 @@ O plano de contas inicial cria contas compartilhadas em BRL para valores a liqui
 
 A API administrativa permite cadastrar empresas e participantes sem depender do provedor financeiro. O CPF/CNPJ é armazenado apenas com dígitos e o sistema exige 11 ou 14 dígitos; a validação de dígitos verificadores e a verificação documental/KYC ainda dependem do fluxo de compliance que será integrado.
 
-O vínculo com o provedor é separado do cadastro do participante. Cada participante pode ter um registro por provedor em `zp_provider_recipients`, com identificador externo, status de onboarding e status KYC. O endpoint apenas registra/sincroniza dados internos: não cria beneficiário no provedor nem inicia pagamentos.
+O vínculo com o provedor é separado do cadastro do participante. Cada participante tem um registro em `zp_provider_recipients`. **KYC aprovado só com prova da Z2PAY** (webhook assinado ou sync provando `status:"active"`, análise encerrada e sem pendência bloqueante, com fonte/data/ambiente registrados): aprovação manual, de painel, de provedor genérico ou simulada em sandbox nunca aprova recebedor real, e prova de sandbox não vale em produção. O link KYC é gerado automaticamente ao criar/atualizar o recebedor e devolvido na resposta (efêmero, nunca persistido). Depois do envio/aprovação os dados do recebedor travam; alteração só via suporte/admin com `supportReason`, auditada em `zp_recipient_audit_events`, invalidando a prova até novo sync. Mesmo CPF/CNPJ em papéis diferentes (empresa/sócio/autônomo) reaproveita o mesmo recebedor/KYC no mesmo ambiente, com participante e saldo separados.
 
 Todas as alterações administrativas são registradas em `zp_auth_audit`. Os endpoints de escrita exigem perfil `superadmin` ou `admin`. A interface visual de gestão dessas entidades será construída sobre essas rotas.
 
@@ -148,7 +148,7 @@ O cadastro de empresas é iniciado pelo produto (Booking, Flow ou Orbit), nunca 
 Rotas de integração:
 - `POST /api/v1/recipients` — cria/vincula a empresa e o participante no Pay usando `externalOrganizationId` estável do produto; solicita a criação mínima do recebedor na Z2PAY.
 - `GET /api/v1/recipients/:participantId` — consulta o vínculo, status de cadastro e KYC.
-- `POST /api/v1/recipients/:participantId/kyc-link` — gera link individual de KYC. A URL é efêmera e deve ser apresentada pelo produto ao empresário; não é armazenada no Pay.
+- `POST /api/v1/recipients/:participantId/kyc-link` — novo link individual de KYC quando necessário. Normalmente não é preciso chamar: criar/atualizar e sincronizar já devolvem `kycUrl` automaticamente. A URL é efêmera e não é armazenada no Pay.
 - `POST /api/v1/recipients/:participantId/sync` — solicita sincronização imediata do status na Z2PAY.
 
 O cadastro mínimo enviado à Z2PAY contém somente nome, e-mail, documento e tipo. Dados bancários/endereço não são enviados parcialmente; o empresário conclui as informações exigidas no formulário hospedado de KYC. O mesmo documento pode ser reaproveitado pelo provedor quando já estiver cadastrado em outra conta, conforme contrato da Z2PAY.
