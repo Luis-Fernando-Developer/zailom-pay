@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getCurrentUser } from "./auth.js";
 import { z2payRequest } from "./providers/z2pay.js";
-import { isRecipientKycApproved, z2payProofEnvironment } from "./z2pay-core.js";
+import { isRecipientKycApproved, kycApprovalView, z2payProofEnvironment } from "./z2pay-core.js";
 import { recipientProofOf, syncRecipientFromProvider } from "./recipients-balance.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -52,7 +52,7 @@ async function autoKycLink(pool, participantId, externalRecipientId) {
         message: "Não foi possível gerar o link de verificação agora. Atualize o recebedor para receber um novo link." };
     }
   }
-  return { row, kycApproved, kycUrl, kycUrlExpiresAt, kycLinkError };
+  return { row, kycApproved, ...kycApprovalView(recipientProofOf(row), environment), kycUrl, kycUrlExpiresAt, kycLinkError };
 }
 
 export async function registerZ2PayRecipientRoutes(app, pool) {
@@ -278,7 +278,7 @@ export async function registerZ2PayRecipientRoutes(app, pool) {
     const externalId = linked.rows[0].external_recipient_id;
     const auto = await autoKycLink(pool, id, externalId);
     if (auto.kycApproved)
-      return { kycUrl: null, expiresAt: null, ephemeral: true, alreadyApproved: true, kycApproved: true };
+      return { kycUrl: null, expiresAt: null, ephemeral: true, alreadyApproved: true, kycApproved: true, kycProof: true, environment: auto.environment ?? null, kycEnvironment: auto.kycEnvironment ?? null, testApproval: auto.testApproval === true, simulation: false, kycLinkRequired: false };
     if (auto.kycUrl) {
       await pool.query(
         "insert into public.zp_auth_audit(user_id,event_type,metadata) values($1,'z2pay_kyc_link_generated',$2::jsonb)",

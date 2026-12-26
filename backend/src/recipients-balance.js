@@ -139,7 +139,7 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
           select participant_id from public.zp_provider_recipients
            where provider_code = 'z2pay' and external_recipient_id = $1)`,
       [externalRecipientId, kycStatus]);
-  return { providerStatus, kycStatus, kycProof: proven, kycEnvironment: environment, contractSignatureRequired: contractRequired, data };
+  return { providerStatus, kycStatus, kycProof: proven, kycApproved: proven, kycEnvironment: environment, environment, testApproval: proven && environment === "sandbox", simulation: false, contractSignatureRequired: contractRequired, data };
 }
 
 async function internalBalance(client, participantId, environment) {

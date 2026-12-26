@@ -60,6 +60,27 @@ export function isRecipientKycApproved(recipient, productEnvironment = null) {
 }
 
 /**
+ * Visão explícita da prova para quem consome a API: aprovação sandbox
+ * (automática, sem documento) é aprovação DE TESTE, válida só no
+ * sandbox e rotulada como tal — nunca "simulação" nem aprovação de
+ * produção. Sem prova neste ambiente, kycLinkRequired manda gerar o
+ * link real de verificação (documento) em vez de dizer "já aprovado".
+ */
+export function kycApprovalView(recipient, productEnvironment = null) {
+  const kycApproved = isRecipientKycApproved(recipient, productEnvironment);
+  const environment = productEnvironment ?? recipient?.kycEnvironment ?? null;
+  return {
+    kycApproved,
+    kycProof: kycApproved,
+    kycEnvironment: recipient?.kycEnvironment ?? null,
+    environment,
+    testApproval: kycApproved && environment === "sandbox",
+    simulation: false,
+    kycLinkRequired: Boolean(recipient?.externalRecipientId && !kycApproved),
+  };
+}
+
+/**
  * A resposta da Z2PAY prova aprovação? Exige status active, rodada de
  * análise encerrada (analysisComplete !== false) e nenhuma pendência
  * bloqueante aberta. Sem isso é só "em análise", nunca aprovado.

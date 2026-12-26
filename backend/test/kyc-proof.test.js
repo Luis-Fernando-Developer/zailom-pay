@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  assertRecipientApproved, changedRecipientFields, isRecipientKycApproved,
+  assertRecipientApproved, changedRecipientFields, isRecipientKycApproved, kycApprovalView,
   mapRecipientStatus, mapZ2PayWebhookEvent, recipientApprovalProven,
   recipientBalanceStatus, z2payProofEnvironment,
 } from "../src/z2pay-core.js";
@@ -96,4 +96,23 @@ test("saldo: motivo específico em vez de erro genérico", () => {
   assert.equal(recipientBalanceStatus(proven("sandbox"), "production"),
     "recipient_kyc_not_approved");
   assert.equal(recipientBalanceStatus(proven(), "production"), "ok");
+});
+
+test("KYC sandbox: aprovação automática é de teste, sem prova gera link", () => {
+  const sandbox = kycApprovalView(proven("sandbox"), "sandbox");
+  assert.equal(sandbox.kycApproved, true);
+  assert.equal(sandbox.testApproval, true);
+  assert.equal(sandbox.simulation, false);
+  assert.equal(sandbox.kycLinkRequired, false);
+  // A mesma prova em produção não aprova e exige link/documento.
+  const prod = kycApprovalView(proven("sandbox"), "production");
+  assert.equal(prod.kycApproved, false);
+  assert.equal(prod.testApproval, false);
+  assert.equal(prod.kycLinkRequired, true);
+  // Aprovado gravado sem prova (sem documento/sync) exige link.
+  const unproven = kycApprovalView(
+    { externalRecipientId: "rec_1", providerStatus: "active", kycStatus: "approved" },
+    "production");
+  assert.equal(unproven.kycApproved, false);
+  assert.equal(unproven.kycLinkRequired, true);
 });

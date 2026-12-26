@@ -3,7 +3,7 @@ import { getCurrentUser } from "./auth.js";
 import { authenticateProductApiKey } from "./integrations.js";
 import { z2payRequest } from "./providers/z2pay.js";
 import {
-  changedRecipientFields, isRecipientKycApproved, normalizeRecipientPixKey,
+  changedRecipientFields, isRecipientKycApproved, kycApprovalView, normalizeRecipientPixKey,
   recipientEnvironmentAllowed,
 } from "./z2pay-core.js";
 import { recipientProofOf, syncRecipientFromProvider } from "./recipients-balance.js";
@@ -383,7 +383,7 @@ export async function registerProductRecipientRoutes(app,pool){
       catch(error){kycLinkError={code:error.code??"kyc_link_unavailable",message:"Não foi possível gerar o link de verificação agora. Atualize o cadastro para receber um novo link."};}
     }
     return reply.code(created?201:202).send({
-      recipient:{participantId:row.participant_id,externalOrganizationId:externalId,externalRecipientId:row.external_recipient_id,documentType:document.length===11?"individual":"company",onboardingStatus:row.onboarding_status,kycStatus:row.kyc_status,providerStatus:row.provider_status??null,kycApproved,kycVerifiedAt:row.kyc_verified_at??null,kycVerificationSource:row.kyc_verification_source??null,kycEnvironment:row.kyc_environment??null,recipientDataLocked:Boolean(row.recipient_data_locked_at),reusedSameHolder:Boolean(reusable),registrationStatus:row.registration_status,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkRequired:Boolean(row.external_recipient_id&&!kycApproved)},
+      recipient:{participantId:row.participant_id,externalOrganizationId:externalId,externalRecipientId:row.external_recipient_id,documentType:document.length===11?"individual":"company",onboardingStatus:row.onboarding_status,kycStatus:row.kyc_status,providerStatus:row.provider_status??null,kycApproved,...kycApprovalView(recipientProofOf(row),product.environment),kycVerifiedAt:row.kyc_verified_at??null,kycVerificationSource:row.kyc_verification_source??null,kycEnvironment:row.kyc_environment??null,recipientDataLocked:Boolean(row.recipient_data_locked_at),reusedSameHolder:Boolean(reusable),registrationStatus:row.registration_status,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkRequired:Boolean(row.external_recipient_id&&!kycApproved)},
       kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,
       kycLinkError,pixUpdateBlocked,
       retryScheduled:!created,errorCode:row.error_code??null});
@@ -412,7 +412,7 @@ export async function registerProductRecipientRoutes(app,pool){
     if(!result.rowCount)return reply.code(404).send({error:"Recebedor não encontrado para este produto.",code:"recipient_not_found"});
     const row=result.rows[0];
     const kycApproved=isRecipientKycApproved(recipientProofOf(row),product.environment);
-    return {recipient:{...row,kyc_approved:kycApproved,recipient_data_locked:Boolean(row.recipient_data_locked_at),kyc_link_required:Boolean(row.external_recipient_id&&!kycApproved)}};
+    const view=kycApprovalView(recipientProofOf(row),product.environment);return {recipient:{...row,kyc_approved:kycApproved,kycApproved,...view,recipient_data_locked:Boolean(row.recipient_data_locked_at),kyc_link_required:view.kycLinkRequired}};
   });
 
   app.post("/api/v1/recipients/:participantId/kyc-link",async(request,reply)=>{
@@ -422,7 +422,7 @@ export async function registerProductRecipientRoutes(app,pool){
     if(!linked)return reply.code(404).send({error:"Recebedor não encontrado para este produto.",code:"recipient_not_found"});
     if(!linked.external_recipient_id)return reply.code(409).send({error:"O cadastro ainda não foi criado na Z2PAY. Confira os dados do titular e atualize o cadastro antes de abrir a verificação.",code:"recipient_not_created"});
     if(isRecipientKycApproved(recipientProofOf(linked),product.environment))
-      return {kycUrl:null,expiresAt:null,ephemeral:true,alreadyApproved:true,kycApproved:true};
+      return {kycUrl:null,expiresAt:null,ephemeral:true,alreadyApproved:true,...kycApprovalView(recipientProofOf(linked),product.environment)};
     try{
       const link=await generateKycLink(product.code,linked.participant_id,linked.external_recipient_id);
       return {kycUrl:link.kycUrl,expiresAt:link.kycUrlExpiresAt,kycUrlExpiresAt:link.kycUrlExpiresAt,ephemeral:true};
@@ -443,7 +443,7 @@ export async function registerProductRecipientRoutes(app,pool){
         try{kycLink=await generateKycLink(product.code,linked.participant_id,linked.external_recipient_id);}
         catch(error){kycLinkError={code:error.code??"kyc_link_unavailable",message:"Não foi possível gerar o link de verificação agora."};}
       }
-      return {synced:true,providerStatus:synced.providerStatus,mappedStatus:synced.kycStatus,kycApproved,contractSignatureRequired:synced.contractSignatureRequired,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkError};
+      const view={kycApproved,kycProof:kycApproved,kycEnvironment:synced.kycEnvironment??null,environment:product.environment,testApproval:kycApproved&&product.environment==="sandbox",simulation:false,kycLinkRequired:Boolean(!kycApproved)};return {synced:true,providerStatus:synced.providerStatus,mappedStatus:synced.kycStatus,...view,recipient:{participantId:linked.participant_id,externalRecipientId:linked.external_recipient_id,kycStatus:synced.kycStatus,...view,kycUrl:kycLink?.kycUrl??null},contractSignatureRequired:synced.contractSignatureRequired,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkError};
     }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_SYNC_FAILED"});}
   });
 }
