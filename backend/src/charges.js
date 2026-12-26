@@ -15,6 +15,9 @@ import {
 } from "./charges-core.js";
 import { getChargeProvider } from "./providers/charge-provider.js";
 import { syncRecipientFromProvider } from "./recipients-balance.js";
+import {
+  ensurePaymentCustomer, recordSavedCard, validateSavedCardOwnership,
+} from "./payment-methods.js";
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha = (v) => createHash("sha256").update(v).digest("hex");
@@ -30,6 +33,7 @@ const CHARGE_COLUMNS = `id, product_id, environment, external_reference, amount_
   currency, method, status, description, provider_code, provider_charge_id,
   provider_payment_id, provider_status,
   checkout_url, pix_qr_code, pix_payload, bank_slip_url, checkout_token_hash,
+  external_customer_id, provider_customer_id, saved_card_id, saved_card,
   request_hash, paid_at, refunded_at, created_at, updated_at`;
 
 async function findCharge(client, product, id) {
@@ -282,11 +286,31 @@ export async function registerChargeRoutes(app, pool) {
       provider.assertUsable(product); // indisponível = nada é criado nem retido
 
       const recipients = await resolveChargeRecipients(pool, product, input, provider.code);
+      // Cartão salvo/token: dono validado e cust_ garantido ANTES de
+      // gastar o tok_ de uso único. Token sem save não manda
+      // customerId (única forma de não salvar na Z2PAY).
+      let paymentCustomer = null;
+      if (input.card && provider.code === "z2pay") {
+        if (input.card.card_id) {
+          const owned = await validateSavedCardOwnership(
+            pool, product, input.card.external_customer_id, input.card.card_id);
+          paymentCustomer = owned.mapping;
+        } else if (input.card.save) {
+          paymentCustomer = await ensurePaymentCustomer(
+            pool, product, input.card.external_customer_id, input.payer);
+        }
+      }
       const chargeId = randomUUID();
       const checkoutToken = randomBytes(24).toString("base64url");
       const created = await provider.createCharge({
         chargeId, input, checkoutToken, apiPublicUrl: apiPublicUrl(), recipients,
+        paymentCustomer,
       });
+      // crd_ materializado (save) ou usado (card_id): cache mascarado
+      // do dono, mesmo se a autorização for recusada depois.
+      if (created.savedCard && paymentCustomer)
+        await recordSavedCard(pool, product, paymentCustomer, created.savedCard)
+          .catch(() => {});
 
       const client = await pool.connect();
       try {
@@ -297,9 +321,10 @@ export async function registerChargeRoutes(app, pool) {
               amount_minor, currency, method, status, description, payer, recipients, split,
               return_url, metadata, provider_code, provider_charge_id, checkout_url,
               pix_qr_code, pix_payload, bank_slip_url, checkout_token_hash,
-              provider_payment_id, provider_status)
+              provider_payment_id, provider_status,
+              external_customer_id, provider_customer_id, saved_card_id, saved_card)
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$11::jsonb,$12::jsonb,$13::jsonb,
-                   $14,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+                   $14,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28::jsonb)
            on conflict do nothing
            returning ${CHARGE_COLUMNS}`,
           [chargeId, product.id, product.environment, input.externalReference, idempotencyKey,
@@ -313,7 +338,11 @@ export async function registerChargeRoutes(app, pool) {
            provider.code,
            created.providerChargeId, created.checkoutUrl, created.pixQrCode,
            created.pixPayload, created.bankSlipUrl, sha(checkoutToken),
-           created.providerPaymentId ?? null, created.providerStatus ?? null]);
+           created.providerPaymentId ?? null, created.providerStatus ?? null,
+           input.card?.external_customer_id ?? null,
+           paymentCustomer?.provider_customer_id ?? null,
+           created.savedCard?.id ?? null,
+           created.savedCard ? JSON.stringify(created.savedCard) : null]);
         if (!inserted.rowCount) {
           // Corrida com a mesma chave: devolve a cobrança que venceu.
           await client.query("rollback");
@@ -350,6 +379,19 @@ export async function registerChargeRoutes(app, pool) {
           `insert into public.zp_charge_status_events (charge_id, to_status, source)
            values ($1,'pending','api')`, [chargeId]);
         await client.query("commit");
+        // Cartão decide na hora: paid/refused já transiciona (divisão +
+        // webhook), sem esperar polling. PIX/boleto seguem pending.
+        const immediate = {
+          paid: "paid", refused: "failed", failed: "failed",
+          canceled: "cancelled", cancelled: "cancelled",
+        }[created.providerStatus];
+        if (immediate && provider.code === "z2pay") {
+          try {
+            const result = await transitionCharge(
+              pool, product, chargeId, immediate, "provider_webhook", request.log);
+            return reply.code(201).send(publicCharge(result.charge));
+          } catch { /* webhook/polling reconcilia */ }
+        }
         return reply.code(201).send(publicCharge(inserted.rows[0]));
       } catch (error) {
         await client.query("rollback").catch(() => {});

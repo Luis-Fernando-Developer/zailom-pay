@@ -113,9 +113,44 @@ com mensagem clara para o cliente final.
 
 A divisão é congelada na criação em `zp_charge_split_entries`
 (uma linha por beneficiário com parte > 0: `pending → paid → reversed`).
-Migrações `015`–`019` (a `019_kyc_proof_recipient_lock` rebaixa
+Migrações `015`–`020` (a `019_kyc_proof_recipient_lock` rebaixa
 aprovado sem prova, trava dados e cria a auditoria), aplicadas
 automaticamente na inicialização da API — basta o redeploy da stack.
+
+## Cartão salvo (Tokenizer Z2PAY)
+
+PAN/CVV só no navegador do cliente, direto no Tokenizer da Z2PAY; o
+Booking/Pay só veem o `tok_` de uso único (24h) ou o `crd_` salvo.
+Token nunca é gravado nem logado; respostas sempre mascaradas
+`{id, brand, last4, holder_name, exp_month, exp_year, status}`.
+
+- `GET /v1/payment-methods/tokenizer-config` (escopo `payments:read`)
+  → `{company_id, environment, api_base_url}` p/ configurar o SDK no
+  navegador (`api_base_url` sem `/v1`, como o SDK pede). Sem
+  `Z2PAY_COMPANY_ID` no Pay: `503 tokenizer_not_configured` com
+  mensagem em português.
+- `POST /v1/customers/{externalId}/cards` (`payments:write`)
+  `{token, payer {name,email,phone,cpf_cnpj}}` → `201 {card, cards}`.
+  Cria/reaproveita o cliente Z2PAY (`cust_`, documento/e-mail únicos)
+  e salva via `POST /customers/{cust}/cards {token}`, sem cobrar.
+- `GET /v1/customers/{externalId}/cards` (`payments:read`) →
+  `{cards:[...]}` (`[]` se o cliente ainda não tem cadastro).
+- `DELETE /v1/customers/{externalId}/cards/{cardId}` (`payments:write`)
+  → `{deleted:true, card}` desativado; repetir é idempotente; cartão
+  de outro cliente é `404 saved_card_not_found`.
+- Cobrança: `POST /v1/charges` com `method:"CREDIT_CARD"` e
+  `card {token, card_id, save, external_customer_id}` (token xor
+  card_id). `save:true` + token manda `customerId` + token na
+  transação e a Z2PAY materializa o `crd_`; token sem `save` cobra
+  uma vez e não salva; `card_id` cobra o salvo
+  (`payments[].creditCard.id`) após validar o dono. Resposta da
+  cobrança traz `saved_card` mascarado (ou `null`). Cartão decide na
+  hora: aprovado/recusado já transiciona a cobrança (divisão+webhook).
+  Retry da mesma cobrança com `tok_` novo é replay idempotente.
+- Mapping cliente/cartão: migration `020_payment_customers_saved_cards`
+  (produto+ambiente; documento/e-mail só como hash). No provider
+  simulado `sandbox`, cartão é fictício e nenhum `crd_` real nasce —
+  cartão de verdade exige provider `z2pay` (sandbox Z2PAY primeiro).
 
 ## Webhook para o Booking
 
@@ -156,8 +191,8 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
   `Z2PAY_ENVIRONMENT=sandbox` + `https://api.sandbox.z2pay.com/v1`;
   produção só com `Z2PAY_ENVIRONMENT=production` + provider `z2pay` +
   `https://api.z2pay.com/v1`. Mistura de ambientes é recusada.
-  Cartão recusa (`422 method_not_supported_by_provider`): a Z2PAY exige
-  token do Tokenizer, que este contrato não envia.
+  Cartão de crédito vai pelo Tokenizer/cartão salvo (abaixo); débito
+  recusa (`422 method_not_supported_by_provider`).
 
 A divisão é congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
@@ -174,6 +209,8 @@ No Pay (variáveis da stack no Portainer):
 - `ZAILOM_PAY_WEBHOOK_SECRET=<segredo forte gerado uma vez>`
 - (já existentes) `Z2PAY_ENABLED`, `Z2PAY_ENVIRONMENT`,
   `Z2PAY_API_BASE_URL`, `Z2PAY_API_KEY`, `Z2PAY_WEBHOOK_SECRET`
+- `Z2PAY_COMPANY_ID=comp_...` (company pública do Tokenizer, do
+  Dashboard Z2PAY; sem ela o cartão responde erro claro em PT)
 
 No Booking (secrets das Edge Functions):
 

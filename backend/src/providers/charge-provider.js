@@ -20,6 +20,7 @@ import {
   mapTransactionResponse, z2payEnvironmentDecision,
 } from "../z2pay-core.js";
 import { z2payRequest } from "./z2pay.js";
+import { maskSavedCard } from "../saved-cards-core.js";
 
 const sha = (v) => createHash("sha256").update(v).digest("hex");
 const notReady = () => new ChargeError(
@@ -47,6 +48,16 @@ function sandboxProvider() {
           ? `SANDBOX-PIX-${digest}-${fromMinor(input.amountMinor).toFixed(2)}` : null,
         pixQrCode: null,
         bankSlipUrl: input.method === "BOLETO" ? checkoutUrl : null,
+        // Simulado: nenhum cartão real é salvo/cobrado; o crd_ fictício
+        // só mantém a forma da resposta p/ teste do Booking.
+        savedCard: input.card?.card_id
+          ? { id: input.card.card_id, brand: null, last4: null,
+              holder_name: null, exp_month: null, exp_year: null, status: "active" }
+          : input.card?.save
+            ? { id: `crd_sandbox_${sha(`${input.card.external_customer_id}:${input.card.token}`).slice(0, 24)}`,
+                brand: null, last4: null, holder_name: null,
+                exp_month: null, exp_year: null, status: "active" }
+            : null,
         splitEntries: null, // divisão do contrato, sem ajuste
       };
     },
@@ -71,7 +82,7 @@ function z2payProvider(env, deps) {
      *   autonomous: idem }
      * Sem KYC aprovado (status active) não é destino de split.
      */
-    async createCharge({ chargeId, input, recipients }) {
+    async createCharge({ chargeId, input, recipients, paymentCustomer = null }) {
       const slices = [];
       if (input.splitMinor.company > 0) {
         assertRecipientApproved(recipients?.company, "company", recipients?.company?.productEnvironment ?? null);
@@ -111,7 +122,7 @@ function z2payProvider(env, deps) {
         owner: { recipientId: owner.id, amountMinor: input.splitMinor.zailom_fee },
         amountMinor: input.amountMinor,
       });
-      const payload = buildTransactionPayload({ input, splitConfig: config, chargeId });
+      const payload = buildTransactionPayload({ input, splitConfig: config, chargeId, paymentCustomer });
       let response;
       try {
         response = await request({
@@ -127,8 +138,21 @@ function z2payProvider(env, deps) {
           error.status === 400 ? 422 : 502,
           error.code ?? "charge_provider_error");
       }
+      const mapped = mapTransactionResponse(response.data);
+      // Resposta só com cardId: busca o mascarado (GET por ID encontra
+      // na hora). Falha aqui não desfaz a cobrança — volta o id.
+      if (mapped.savedCard && !mapped.savedCard.last4 &&
+          paymentCustomer?.provider_customer_id) {
+        try {
+          const found = await request({
+            method: "GET",
+            path: `/customers/${encodeURIComponent(paymentCustomer.provider_customer_id)}/cards/${encodeURIComponent(mapped.savedCard.id)}`,
+          });
+          mapped.savedCard = maskSavedCard(found.data?.data ?? found.data) ?? mapped.savedCard;
+        } catch { /* saved_card com id já permite ao Booking listar depois */ }
+      }
       return {
-        ...mapTransactionResponse(response.data),
+        ...mapped,
         splitEntries: entries,
         splitAdjustmentMinor: adjustmentMinor,
       };

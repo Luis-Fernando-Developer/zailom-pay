@@ -130,21 +130,67 @@ export function validateChargeInput(body) {
     if (!parsed || !["https:", "http:"].includes(parsed.protocol))
       throw new ChargeError("URL de retorno inválida.", 400, "invalid_return_url");
   }
-  const metadata = b.metadata && typeof b.metadata === "object" && !Array.isArray(b.metadata)
+  const metadataIn = b.metadata && typeof b.metadata === "object" && !Array.isArray(b.metadata)
     ? b.metadata : {};
+  // Token/PAN/CVV nunca são persistidos (metadata vai para o banco).
+  const metadata = Object.fromEntries(Object.entries(metadataIn).filter(([key]) =>
+    !/token|card|cvv|pan|password|secret/i.test(key)));
+
+  // Cartão salvo/token do Tokenizer (contrato Booking): só referência
+  // opaca (tok_ de uso único ou crd_ reutilizável), nunca PAN/CVV.
+  let card = null;
+  if (b.card !== undefined && b.card !== null) {
+    const cardIn = b.card && typeof b.card === "object" && !Array.isArray(b.card) ? b.card : null;
+    if (!cardIn || Object.keys(cardIn).some((key) =>
+      /number|pan|cvv|cvc|expir|holder/i.test(key)))
+      throw new ChargeError(
+        "Envie apenas o token ou o cartão salvo, nunca os dados do cartão.",
+        400, "invalid_card");
+    if (method !== "CREDIT_CARD")
+      throw new ChargeError(
+        "Cartão salvo/token só pode ser usado em cobrança de cartão de crédito.",
+        400, "invalid_card_method");
+    const token = clean(cardIn.token, 300);
+    const cardId = clean(cardIn.card_id, 160);
+    const externalCustomerId = clean(cardIn.external_customer_id, 160);
+    const save = cardIn.save === true;
+    if (Boolean(token) === Boolean(cardId))
+      throw new ChargeError(
+        "Informe o token do cartão ou um cartão salvo, apenas um dos dois.",
+        400, "invalid_card");
+    if (token && !/^tok_[A-Za-z0-9_-]{8,}$/.test(token))
+      throw new ChargeError("Token do cartão inválido. Gere um novo e tente de novo.", 400, "invalid_card_token");
+    if (cardId && !/^crd_[A-Za-z0-9_-]{8,}$/.test(cardId))
+      throw new ChargeError("Cartão salvo inválido.", 400, "invalid_saved_card");
+    if (externalCustomerId && !/^[A-Za-z0-9_.:-]{1,160}$/.test(externalCustomerId))
+      throw new ChargeError("Cliente do cartão inválido.", 400, "invalid_external_customer");
+    if ((cardId || save) && !externalCustomerId)
+      throw new ChargeError(
+        "Para usar ou salvar o cartão, informe o cliente dono dele.",
+        400, "external_customer_required");
+    if (save && !token)
+      throw new ChargeError("Só um cartão novo (token) pode ser salvo na cobrança.", 400, "invalid_card");
+    card = { token, card_id: cardId, save, external_customer_id: externalCustomerId };
+  }
 
   return {
     externalReference, amountMinor, currency, method,
     description: clean(b.description, 240),
     payer, recipients, splitMinor,
     autonomousSharePct: Number.isFinite(sharePct) ? Math.min(100, Math.max(0, sharePct)) : 0,
-    returnUrl, metadata,
+    returnUrl, metadata, card,
   };
 }
 
 /** Hash estável do pedido normalizado: mesma chave + outro conteúdo = conflito. */
 export function chargeRequestHash(input) {
-  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  // O tok_ é de uso único: retry com token novo da MESMA cobrança é
+  // replay (devolve a existente), não conflito. O token em si nunca
+  // entra no hash gravado — só a presença dele.
+  const safe = input.card
+    ? { ...input, card: { ...input.card, token: input.card.token ? "present" : null } }
+    : input;
+  return createHash("sha256").update(JSON.stringify(safe)).digest("hex");
 }
 
 /** Idempotência: 'replay' devolve a cobrança existente; 'conflict' é 409. */
@@ -234,6 +280,9 @@ export function publicCharge(row) {
     pix_qr_code: row.pix_qr_code ?? null,
     pix_payload: row.pix_payload ?? null,
     bank_slip_url: row.bank_slip_url ?? null,
+    // Cartão salvo mascarado (brand/last4/validade), quando a cobrança
+    // usou/salvou um; nunca token, PAN ou CVV.
+    saved_card: row.saved_card ?? null,
     paid_at: row.paid_at ? new Date(row.paid_at).toISOString() : null,
     created_at: row.created_at ? new Date(row.created_at).toISOString() : null,
   };

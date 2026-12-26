@@ -20,6 +20,7 @@
 // - Estorno: POST /transactions/:id/refund {reason} (obrigatório),
 //   Idempotency-Key suportado.
 import { ChargeError } from "./charges-core.js";
+import { maskSavedCard } from "./saved-cards-core.js";
 
 /**
  * Status do vínculo Z2PAY -> kyc_status interno (zp_kyc_status).
@@ -213,52 +214,74 @@ export function buildSplitConfig({ slices, owner, amountMinor }) {
   return { config, entries, adjustmentMinor };
 }
 
-const PAYMENT_METHODS = { PIX: "pix", BOLETO: "boleto" };
+const PAYMENT_METHODS = { PIX: "pix", BOLETO: "boleto", CREDIT_CARD: "credit_card" };
 
 /**
- * Corpo de POST /transactions. Cartão exige token do Tokenizer
- * (creditCard.token), que o contrato do Booking não envia: recusa
- * clara em vez de inventar checkout. PIX/boleto dispensam o objeto
- * do meio (defaults da Z2PAY: Pix 30 min, boleto 3 dias).
+ * Corpo de POST /transactions. Cartão: payments[].creditCard.token
+ * (tok_ do Tokenizer, uso único) ou .id (crd_ salvo). Salvar é
+ * customerId + token (a Z2PAY materializa o crd_ sem flag); token
+ * sem customerId cobra uma vez e não salva nada. PIX/boleto dispensam
+ * o objeto do meio (defaults da Z2PAY: Pix 30 min, boleto 3 dias).
+ * paymentCustomer = mapping validado por charges.js/payment-methods.js.
  */
-export function buildTransactionPayload({ input, splitConfig, chargeId }) {
+export function buildTransactionPayload({ input, splitConfig, chargeId, paymentCustomer = null }) {
   const paymentMethod = PAYMENT_METHODS[input.method];
   if (!paymentMethod)
     throw new ChargeError(
       "Pagamento com cartão indisponível no momento. Use PIX ou boleto.",
       422, "method_not_supported_by_provider");
+  const card = input.card ?? null;
+  if (input.method === "CREDIT_CARD" && !card)
+    throw new ChargeError(
+      "Para pagar com cartão, informe um cartão novo ou um cartão salvo.",
+      422, "card_required");
+  if (card?.card_id && !paymentCustomer?.provider_customer_id)
+    throw new ChargeError(
+      "Cartão salvo não encontrado para este cliente.", 404, "saved_card_not_found");
+  if (card?.save && !paymentCustomer?.provider_customer_id)
+    throw new ChargeError(
+      "Para salvar o cartão, informe nome, e-mail e CPF/CNPJ do cliente.",
+      422, "payer_incomplete_for_saved_card");
   const document = input.payer.cpf_cnpj ?? "";
   if (!input.payer.name || !input.payer.email || ![11, 14].includes(document.length))
     throw new ChargeError(
       "Para gerar o pagamento, informe nome, e-mail e CPF/CNPJ do cliente.",
       422, "payer_incomplete_for_provider");
-  const customer = {
-    name: input.payer.name,
-    email: input.payer.email,
-    document,
-    documentType: document.length === 11 ? "cpf" : "cnpj",
-    type: document.length === 11 ? "individual" : "company",
+  const payment = {
+    paymentMethod,
+    amount: input.amountMinor,
+    split: splitConfig,
   };
-  if (input.payer.phone) customer.phone = input.payer.phone;
-  return {
+  if (card) payment.creditCard = card.card_id ? { id: card.card_id } : { token: card.token };
+  const payload = {
     referenceCode: input.externalReference,
     additionalInfo: {
       zailomChargeId: chargeId,
       externalReference: input.externalReference,
       product: "booking",
     },
-    customer,
     items: [{
       description: input.description ?? "Agendamento online",
       quantity: 1,
       amount: input.amountMinor,
     }],
-    payments: [{
-      paymentMethod,
-      amount: input.amountMinor,
-      split: splitConfig,
-    }],
+    payments: [payment],
   };
+  if (paymentCustomer?.provider_customer_id && (card?.card_id || card?.save)) {
+    // Cadastro reutilizável: é o customerId que liga o crd_ ao cliente.
+    payload.customerId = paymentCustomer.provider_customer_id;
+  } else {
+    const customer = {
+      name: input.payer.name,
+      email: input.payer.email,
+      document,
+      documentType: document.length === 11 ? "cpf" : "cnpj",
+      type: document.length === 11 ? "individual" : "company",
+    };
+    if (input.payer.phone) customer.phone = input.payer.phone;
+    payload.customer = customer;
+  }
+  return payload;
 }
 
 /** Resposta da transação -> forma interna do provider. */
@@ -277,6 +300,9 @@ export function mapTransactionResponse(data) {
     pixPayload: payment.pixCopyPaste ?? null,
     pixQrCode: payment.pixUrl ?? null,
     bankSlipUrl: payment.boletoUrl ?? null,
+    // crd_ materializado/usado, já mascarado (nunca token/PAN/CVV).
+    savedCard: maskSavedCard(
+      payment.card ?? (payment.cardId ? { id: payment.cardId } : null)),
   };
 }
 

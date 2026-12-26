@@ -90,7 +90,7 @@ test("payload da transação conforme doc (PIX, centavos, referenceCode)", () =>
   const card = input(); card.method = "CREDIT_CARD";
   assert.throws(
     () => buildTransactionPayload({ input: card, splitConfig: config, chargeId: "x" }),
-    (e) => e.code === "method_not_supported_by_provider");
+    (e) => e.code === "card_required");
 });
 
 test("ambiente: sandbox não vaza p/ produção e vice-versa", () => {

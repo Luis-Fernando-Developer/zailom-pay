@@ -43,10 +43,12 @@ Limites conhecidos (documentados, sem inventar endpoint):
   confere a chave PIX cadastrada do mesmo titular no pedido; o
   destino final é a conta validada. Contrato pendente
   (`contract.signatureRequired`) trava o saque com `409`.
-- **Cartão exige token** (`creditCard.token` do Tokenizer), que o
-  contrato do Booking não envia: no provider `z2pay`, cartão recusa
-  com `422 method_not_supported_by_provider`. PIX e boleto vão por
-  `POST /transactions`. Checkout hospedado da Z2PAY usa split
+- **Cartão salvo/token**: Tokenizer no navegador gera `tok_` de uso
+  único; `POST /customers/{cust}/cards {token}` salva o `crd_` sem
+  cobrar, transação com `customerId`+token salva sozinha, e cobrar o
+  salvo é `payments[].creditCard.id` (contrato em
+  `docs/booking-contrato.md`). Exige `Z2PAY_COMPANY_ID=comp_...` no
+  Pay. Checkout hospedado da Z2PAY usa split
   percentual (soma 100), que perde centavos da divisão fixa — não
   foi usado.
 - **Taxa da Z2PAY** é descontada das fatias com `processingFee`
