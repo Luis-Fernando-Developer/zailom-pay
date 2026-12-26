@@ -6,6 +6,7 @@ import {
   mapRecipientStatus, mapZ2PayWebhookEvent, recipientApprovalProven,
   recipientBalanceStatus, z2payProofEnvironment,
 } from "../src/z2pay-core.js";
+import { providerSyncError } from "../src/product-recipients.js";
 
 const proven = (environment = "production") => ({
   externalRecipientId: "rec_1", providerStatus: "active",
@@ -115,4 +116,13 @@ test("KYC sandbox: aprovação automática é de teste, sem prova gera link", ()
     "production");
   assert.equal(unproven.kycApproved, false);
   assert.equal(unproven.kycLinkRequired, true);
+});
+
+test("sync/kyc-link: erro do provedor vira causa específica, nunca genérico", () => {
+  assert.equal(providerSyncError({ code: "Z2PAY_DISABLED" }).code, "z2pay_not_configured");
+  assert.equal(providerSyncError({ code: "Z2PAY_NOT_CONFIGURED" }).http, 503);
+  assert.equal(providerSyncError({ status: 401 }).code, "z2pay_auth_failed");
+  assert.equal(providerSyncError({ status: 404 }).code, "recipient_not_found_at_provider");
+  assert.match(providerSyncError({ status: 500 }).message, /HTTP 500/);
+  assert.match(providerSyncError(new Error("fetch failed")).message, /falar com a Z2PAY/);
 });

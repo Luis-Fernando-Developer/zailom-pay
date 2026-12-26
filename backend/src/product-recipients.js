@@ -43,6 +43,23 @@ function sanitizeProviderDetails(value, key = "", depth = 0) {
   }
   return String(value).slice(0, 200);
 }
+
+// Erro do provedor/config vira causa específica e segura para a tela do
+// produto (sem dado pessoal): config ausente, credencial recusada,
+// recebedor inexistente neste ambiente ou HTTP do provedor. Antes tudo
+// caía em 5xx genérico e o Booking mascarava como "não processou".
+export function providerSyncError(error, action = "sync") {
+  const code = String(error?.code ?? "");
+  const status = Number(error?.status ?? 0);
+  if (code === "Z2PAY_DISABLED" || code === "Z2PAY_NOT_CONFIGURED")
+    return { http: 503, code: "z2pay_not_configured", message: "A integração com a Z2PAY está desligada ou sem configuração no servidor do Zailom Pay (Z2PAY_ENABLED, Z2PAY_API_KEY e Z2PAY_API_BASE_URL). Confira a stack do Pay e tente novamente." };
+  if (status === 401 || status === 403)
+    return { http: 502, code: "z2pay_auth_failed", message: "A Z2PAY recusou a credencial configurada no Zailom Pay (HTTP " + status + "). Confira Z2PAY_API_KEY e se ela é do mesmo ambiente da Z2PAY_API_BASE_URL (sandbox com sandbox, produção com produção)." };
+  if (status === 404)
+    return { http: 409, code: "recipient_not_found_at_provider", message: "Este recebedor não existe na Z2PAY neste ambiente (pode ter sido criado em outro ambiente ou nunca criado). Atualize o cadastro para criar o recebedor neste ambiente e abrir a verificação." };
+  return { http: 502, code: action === "kyc_link" ? "z2pay_kyc_link_failed" : "z2pay_sync_failed", message: status ? "A Z2PAY respondeu HTTP " + status + " ao " + (action === "kyc_link" ? "gerar o link de verificação" : "sincronizar o status") + ". Tente novamente em instantes; se persistir, confira o log do container do Pay." : "Não foi possível falar com a Z2PAY agora (rede ou tempo esgotado). Tente novamente em instantes." };
+}
+
 const safeError=e=>({
   code:e.code??"Z2PAY_REQUEST_FAILED",
   message:e.status?"Z2PAY respondeu HTTP "+e.status+".":"Não foi possível confirmar a operação na Z2PAY."
@@ -418,7 +435,9 @@ export async function registerProductRecipientRoutes(app,pool){
   app.post("/api/v1/recipients/:participantId/kyc-link",async(request,reply)=>{
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
     if(!recipientEnvironmentAllowed(product.environment,process.env))return reply.code(409).send({error:"Link KYC indisponível neste ambiente.",code:"kyc_link_environment_unavailable"});
-    const linked=await ensureProviderRecipient(product,request.params.participantId);
+    let linked;
+    try{linked=await ensureProviderRecipient(product,request.params.participantId);}
+    catch(error){request.log?.error({code:error.code??"unknown"},"ensureProviderRecipient failed (kyc-link)");return reply.code(502).send({error:"Não foi possível consultar o vínculo do recebedor no Zailom Pay agora. Tente novamente; se persistir, confira o log do container do Pay.",code:"recipient_lookup_failed"});}
     if(!linked)return reply.code(404).send({error:"Recebedor não encontrado para este produto.",code:"recipient_not_found"});
     if(!linked.external_recipient_id)return reply.code(409).send({error:"O cadastro ainda não foi criado na Z2PAY. Confira os dados do titular e atualize o cadastro antes de abrir a verificação.",code:"recipient_not_created"});
     if(isRecipientKycApproved(recipientProofOf(linked),product.environment))
@@ -426,13 +445,15 @@ export async function registerProductRecipientRoutes(app,pool){
     try{
       const link=await generateKycLink(product.code,linked.participant_id,linked.external_recipient_id);
       return {kycUrl:link.kycUrl,expiresAt:link.kycUrlExpiresAt,kycUrlExpiresAt:link.kycUrlExpiresAt,ephemeral:true};
-    }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_KYC_LINK_FAILED"});}
+    }catch(error){const mapped=providerSyncError(error,"kyc_link");request.log?.error({code:error.code??"unknown",status:error.status??null},"kyc-link provider failed");return reply.code(mapped.http).send({error:mapped.message,code:mapped.code});}
   });
 
   app.post("/api/v1/recipients/:participantId/sync",async(request,reply)=>{
     const product=await authenticateProductApiKey(pool,request,reply,"recipients:write");if(!product)return;
     if(!recipientEnvironmentAllowed(product.environment,process.env))return reply.code(409).send({error:"Sincronização de recebedor indisponível neste ambiente.",code:"recipient_sync_environment_unavailable"});
-    const linked=await ensureProviderRecipient(product,request.params.participantId);
+    let linked;
+    try{linked=await ensureProviderRecipient(product,request.params.participantId);}
+    catch(error){request.log?.error({code:error.code??"unknown"},"ensureProviderRecipient failed (sync)");return reply.code(502).send({error:"Não foi possível consultar o vínculo do recebedor no Zailom Pay agora. Tente novamente; se persistir, confira o log do container do Pay.",code:"recipient_lookup_failed"});}
     if(!linked)return reply.code(404).send({error:"Recebedor não encontrado para este produto.",code:"recipient_not_found"});
     if(!linked.external_recipient_id)return reply.code(409).send({error:"Cadastro ainda não criado na Z2PAY. Confira os dados do titular e atualize o cadastro.",code:"recipient_not_created"});
     try{
@@ -444,7 +465,7 @@ export async function registerProductRecipientRoutes(app,pool){
         catch(error){kycLinkError={code:error.code??"kyc_link_unavailable",message:"Não foi possível gerar o link de verificação agora."};}
       }
       const view={kycApproved,kycProof:kycApproved,kycEnvironment:synced.kycEnvironment??null,environment:product.environment,testApproval:kycApproved&&product.environment==="sandbox",simulation:false,kycLinkRequired:Boolean(!kycApproved)};return {synced:true,providerStatus:synced.providerStatus,mappedStatus:synced.kycStatus,...view,recipient:{participantId:linked.participant_id,externalRecipientId:linked.external_recipient_id,kycStatus:synced.kycStatus,...view,kycUrl:kycLink?.kycUrl??null},contractSignatureRequired:synced.contractSignatureRequired,kycUrl:kycLink?.kycUrl??null,kycUrlExpiresAt:kycLink?.kycUrlExpiresAt??null,kycLinkError};
-    }catch(error){return reply.code(error.status??502).send({error:safeError(error).message,code:error.code??"Z2PAY_SYNC_FAILED"});}
+    }catch(error){const mapped=providerSyncError(error,"sync");request.log?.error({code:error.code??"unknown",status:error.status??null},"recipient sync provider failed");return reply.code(mapped.http).send({error:mapped.message,code:mapped.code});}
   });
 }
 
