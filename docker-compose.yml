@@ -32,6 +32,7 @@ services:
       ZAILOM_PAY_WEBHOOK_SECRET: ${ZAILOM_PAY_WEBHOOK_SECRET:-}
     networks:
       - traefik_net
+      - api_traefik_net
       - zailom_pay_net
       - pay_data_net
     depends_on:
@@ -47,13 +48,11 @@ services:
       - "traefik.http.routers.zailom-pay.entrypoints=websecure"
       - "traefik.http.routers.zailom-pay.priority=100"
       - "traefik.http.routers.zailom-pay.tls=true"
-      - "traefik.http.routers.zailom-pay.tls.certresolver=${TRAEFIK_CERTRESOLVER:-leresolver}"
       - "traefik.http.routers.zailom-pay.service=zailom-pay"
       - "traefik.http.routers.zailom-pay-api.rule=Host(`api-pay.zailom.com`)"
       - "traefik.http.routers.zailom-pay-api.entrypoints=websecure"
       - "traefik.http.routers.zailom-pay-api.priority=100"
       - "traefik.http.routers.zailom-pay-api.tls=true"
-      - "traefik.http.routers.zailom-pay-api.tls.certresolver=${TRAEFIK_CERTRESOLVER:-leresolver}"
       - "traefik.http.routers.zailom-pay-api.service=zailom-pay"
       - "traefik.http.services.zailom-pay.loadbalancer.server.port=3001"
     healthcheck:
@@ -85,9 +84,13 @@ volumes:
   zailom_pay_postgres_data:
 
 networks:
+  # Redes externas onde o Traefik da VPS ja esta anexado (Booking e api-booking).
   traefik_net:
     external: true
     name: ${TRAEFIK_NETWORK:-bookingZailom_net}
+  api_traefik_net:
+    external: true
+    name: api-booking-net
   zailom_pay_net:
     external: true
   pay_data_net:

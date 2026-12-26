@@ -19,7 +19,7 @@ begin
        and rel.relname = 'zp_provider_recipients'
        and con.contype = 'u'
        and (
-         select array_agg(att.attname order by att.attname)
+         select array_agg(att.attname::text order by att.attname::text)
            from unnest(con.conkey) as key(attnum)
            join pg_attribute att
              on att.attrelid = rel.oid and att.attnum = key.attnum
