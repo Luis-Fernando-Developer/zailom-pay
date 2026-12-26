@@ -31,23 +31,31 @@ services:
       BOOKING_WEBHOOK_URL: ${BOOKING_WEBHOOK_URL:-}
       ZAILOM_PAY_WEBHOOK_SECRET: ${ZAILOM_PAY_WEBHOOK_SECRET:-}
     networks:
+      - traefik_net
       - zailom_pay_net
       - pay_data_net
     depends_on:
       postgres:
         condition: service_healthy
     labels:
-      - traefik.enable=true
-      - traefik.docker.network=zailom_pay_net
-      - traefik.http.routers.zailom-pay.rule=Host(`pay.zailom.com`)
-      - traefik.http.routers.zailom-pay.entrypoints=websecure
-      - traefik.http.routers.zailom-pay.tls=true
-      - traefik.http.routers.zailom-pay.service=zailom-pay
-      - traefik.http.routers.zailom-pay-api.rule=Host(`api-pay.zailom.com`)
-      - traefik.http.routers.zailom-pay-api.entrypoints=websecure
-      - traefik.http.routers.zailom-pay-api.tls=true
-      - traefik.http.routers.zailom-pay-api.service=zailom-pay
-      - traefik.http.services.zailom-pay.loadbalancer.server.port=3001
+      - "traefik.enable=true"
+      # Rede onde o Traefik da VPS já enxerga os outros produtos Zailom.
+      # Sem isto o container sobe "running", mas nenhum router é publicado
+      # e pay/api-pay respondem o 404 texto puro do Traefik.
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-bookingZailom_net}"
+      - "traefik.http.routers.zailom-pay.rule=Host(`pay.zailom.com`)"
+      - "traefik.http.routers.zailom-pay.entrypoints=websecure"
+      - "traefik.http.routers.zailom-pay.priority=100"
+      - "traefik.http.routers.zailom-pay.tls=true"
+      - "traefik.http.routers.zailom-pay.tls.certresolver=${TRAEFIK_CERTRESOLVER:-leresolver}"
+      - "traefik.http.routers.zailom-pay.service=zailom-pay"
+      - "traefik.http.routers.zailom-pay-api.rule=Host(`api-pay.zailom.com`)"
+      - "traefik.http.routers.zailom-pay-api.entrypoints=websecure"
+      - "traefik.http.routers.zailom-pay-api.priority=100"
+      - "traefik.http.routers.zailom-pay-api.tls=true"
+      - "traefik.http.routers.zailom-pay-api.tls.certresolver=${TRAEFIK_CERTRESOLVER:-leresolver}"
+      - "traefik.http.routers.zailom-pay-api.service=zailom-pay"
+      - "traefik.http.services.zailom-pay.loadbalancer.server.port=3001"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -77,6 +85,9 @@ volumes:
   zailom_pay_postgres_data:
 
 networks:
+  traefik_net:
+    external: true
+    name: ${TRAEFIK_NETWORK:-bookingZailom_net}
   zailom_pay_net:
     external: true
   pay_data_net:
