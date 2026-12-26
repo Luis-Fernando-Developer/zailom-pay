@@ -56,6 +56,15 @@ test("sem chave PIX nem conta, cobrança é bloqueada (nunca reter)", () => {
   withAccount.recipients.company_pix_key = null;
   withAccount.recipients.company_account_id = "acc_1";
   assert.ok(validateChargeInput(withAccount));
+  // Contrato atual do Booking: participant/recipient substituem account.
+  const withParticipant = validBody();
+  withParticipant.recipients.company_pix_key = null;
+  withParticipant.recipients.company_participant_id = "participant-1";
+  withParticipant.recipients.company_recipient_id = "rec_1";
+  const participantInput = validateChargeInput(withParticipant);
+  assert.equal(participantInput.recipients.company_participant_id, "participant-1");
+  assert.equal(participantInput.recipients.company_recipient_id, "rec_1");
+  assert.equal(splitEntries(participantInput)[0].accountId, "rec_1");
   const noSplit = validBody();
   noSplit.split = { autonomous_amount: 0, company_amount: 100, zailom_fee_amount: 0 };
   noSplit.recipients.autonomous_pix_key = null;

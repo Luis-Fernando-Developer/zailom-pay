@@ -85,6 +85,13 @@ export function validateChargeInput(body) {
   const recipients = {
     company_account_id: clean(recIn.company_account_id, 160),
     autonomous_account_id: clean(recIn.autonomous_account_id, 160),
+    // Modelo atual do Booking: recebedor KYC identificado pelo
+    // participante e/ou pelo rec_ do provedor. Sem preservar estes IDs,
+    // a cobrança chegava ao provider sem recebedor e era recusada.
+    company_participant_id: clean(recIn.company_participant_id, 160),
+    autonomous_participant_id: clean(recIn.autonomous_participant_id, 160),
+    company_recipient_id: clean(recIn.company_recipient_id, 160),
+    autonomous_recipient_id: clean(recIn.autonomous_recipient_id, 160),
     company_pix_key: clean(recIn.company_pix_key, 200),
     autonomous_pix_key: clean(recIn.autonomous_pix_key, 200),
   };
@@ -104,11 +111,13 @@ export function validateChargeInput(body) {
 
   // Nunca reter dinheiro: quem tem parte a receber precisa de destino
   // (chave PIX de repasse direto ou conta no Pay/provedor).
-  if (splitMinor.company > 0 && !recipients.company_pix_key && !recipients.company_account_id)
+  if (splitMinor.company > 0 && !recipients.company_pix_key && !recipients.company_account_id &&
+      !recipients.company_participant_id && !recipients.company_recipient_id)
     throw new ChargeError(
       "A empresa ainda não cadastrou a chave PIX de recebimento. Pagamento online indisponível no momento.",
       422, "company_pix_key_missing");
-  if (splitMinor.autonomous > 0 && !recipients.autonomous_pix_key && !recipients.autonomous_account_id)
+  if (splitMinor.autonomous > 0 && !recipients.autonomous_pix_key && !recipients.autonomous_account_id &&
+      !recipients.autonomous_participant_id && !recipients.autonomous_recipient_id)
     throw new ChargeError(
       "O profissional ainda não cadastrou a chave PIX de recebimento. Pagamento online indisponível no momento.",
       422, "autonomous_pix_key_missing");
@@ -158,11 +167,15 @@ export function splitEntries(input) {
   const entries = [];
   if (input.splitMinor.company > 0) entries.push({
     beneficiaryType: "company", amountMinor: input.splitMinor.company,
-    pixKey: input.recipients.company_pix_key, accountId: input.recipients.company_account_id,
+    pixKey: input.recipients.company_pix_key,
+    accountId: input.recipients.company_account_id ?? input.recipients.company_recipient_id ??
+      input.recipients.company_participant_id,
   });
   if (input.splitMinor.autonomous > 0) entries.push({
     beneficiaryType: "autonomous", amountMinor: input.splitMinor.autonomous,
-    pixKey: input.recipients.autonomous_pix_key, accountId: input.recipients.autonomous_account_id,
+    pixKey: input.recipients.autonomous_pix_key,
+    accountId: input.recipients.autonomous_account_id ?? input.recipients.autonomous_recipient_id ??
+      input.recipients.autonomous_participant_id,
   });
   if (input.splitMinor.zailom_fee > 0) entries.push({
     beneficiaryType: "zailom_fee", amountMinor: input.splitMinor.zailom_fee,

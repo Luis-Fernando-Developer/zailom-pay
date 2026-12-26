@@ -184,8 +184,21 @@ export async function transitionCharge(pool, product, chargeId, toStatus, source
  * provider z2pay, sincroniza o KYC antes (status active é a trava).
  */
 async function resolveChargeRecipients(pool, product, input, providerCode) {
-  const resolveOne = async (accountId) => {
-    if (!accountId) return null;
+  const resolveOne = async ({ accountId, participantId, recipientId }) => {
+    if (!accountId && !participantId && !recipientId) return null;
+    // IDs explícitos precisam apontar para o mesmo recebedor. O
+    // account_id legado pode ser participantId ou rec_.
+    const conditions = [];
+    const params = [product.id];
+    const add = (condition, value) => { params.push(value); conditions.push(condition.replace("?", `$${params.length}`)); };
+    if (participantId) add("p.id::text = ?", participantId);
+    if (recipientId) add("r.external_recipient_id = ?", recipientId);
+    if (accountId && accountId !== participantId && accountId !== recipientId)
+      add("(p.id::text = ? or r.external_recipient_id = ?)", accountId), params.push(accountId);
+    // A condição legada usa o mesmo valor duas vezes.
+    if (accountId && accountId !== participantId && accountId !== recipientId)
+      conditions[conditions.length - 1] =
+        `(p.id::text = $${params.length - 1} or r.external_recipient_id = $${params.length})`;
     const result = await pool.query(
       `select p.id as participant_id, r.external_recipient_id, r.provider_status,
               coalesce(r.kyc_status, p.kyc_status)::text as kyc_status,
@@ -195,9 +208,9 @@ async function resolveChargeRecipients(pool, product, input, providerCode) {
          left join public.zp_provider_recipients r
            on r.participant_id = p.id and r.provider_code = 'z2pay'
         where l.product_id = $1
-          and (p.id::text = $2 or r.external_recipient_id = $2)
+          and ${conditions.join(" and ")}
         limit 1`,
-      [product.id, accountId]);
+      params);
     if (!result.rowCount) return null;
     const row = result.rows[0];
     const recipient = {
@@ -226,8 +239,16 @@ async function resolveChargeRecipients(pool, product, input, providerCode) {
     return recipient;
   };
   return {
-    company: await resolveOne(input.recipients.company_account_id),
-    autonomous: await resolveOne(input.recipients.autonomous_account_id),
+    company: await resolveOne({
+      accountId: input.recipients.company_account_id,
+      participantId: input.recipients.company_participant_id,
+      recipientId: input.recipients.company_recipient_id,
+    }),
+    autonomous: await resolveOne({
+      accountId: input.recipients.autonomous_account_id,
+      participantId: input.recipients.autonomous_participant_id,
+      recipientId: input.recipients.autonomous_recipient_id,
+    }),
   };
 }
 
