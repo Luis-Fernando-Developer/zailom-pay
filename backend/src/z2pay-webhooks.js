@@ -5,8 +5,9 @@
 // - transaction.*/payment.*/chargeback.lost -> transição de
 //   zp_charges + fatias da divisão + webhook p/ Booking;
 // - refund.* -> registro de estorno (zp_charge_refunds): processing
-//   retém a divisão, refunded integral reverte, failed/refused
-//   libera o retido sem fingir devolução;
+//   retém a divisão, refunded integral reverte, failed/refused é
+//   prova terminal daquele rfd_ mas o Pay retenta o restante até 3x
+//   (hold mantido) antes de declarar failed e liberar o retido;
 // - recipient.* -> KYC/contrato do recebedor (approved = active);
 // - withdrawal.* -> status do saque auditável.
 // Evento duplicado é reprocessado de forma idempotente (recupera
@@ -45,14 +46,19 @@ export async function processZ2PayEvent(pool, event, log) {
     const product = { id: charge.product_id, code: charge.product_code, environment: charge.environment };
     const outcome = {
       status: action.refundStatus,
+      retryable: true,
       providerRefundIds: action.providerRefundId ? [action.providerRefundId] : [],
+      providerRefundDetails: action.providerRefundId ? [{
+        id: action.providerRefundId, status: action.providerStatus,
+        amount_minor: action.amountMinor ?? null,
+      }] : [],
       providerStatus: action.providerStatus,
       refundedMinor: action.refundStatus === "refunded" ? action.amountMinor : 0,
       code: action.refundStatus === "failed" ? "refund_refused"
         : action.providerStatus === "awaiting_bank_details"
           ? "refund_awaiting_bank_details" : "refund_processing",
       message: action.refundStatus === "failed"
-        ? "O estorno foi recusado pelo provedor de pagamento. Nada foi devolvido ao cliente e o saldo foi liberado de volta."
+        ? "O estorno foi recusado pelo provedor de pagamento. Nada foi devolvido ao cliente nesta tentativa; o saldo segue retido e o restante será tentado novamente automaticamente."
         : action.providerStatus === "awaiting_bank_details"
           ? "Estorno em andamento: aguardando os dados bancários do cliente para devolver o valor do boleto. O saldo segue retido."
           : "Estorno em processamento no provedor. O saldo segue retido até a confirmação.",

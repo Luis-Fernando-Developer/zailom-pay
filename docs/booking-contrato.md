@@ -42,8 +42,8 @@ com mensagem clara para o cliente final.
   `{charge_id|payment_id|provider_charge_id|external_reference,
   reason?, amount?}` no corpo. Enviar `Idempotency-Key` estável do
   cancelamento (header ou `idempotency_key`): repetir com a mesma
-  chave devolve a mesma tentativa sem duplicar no provedor (inclusive
-  o `failed` gravado); mesma chave com dados diferentes →
+  chave devolve a mesma tentativa sem duplicar no provedor; mesma
+  chave com dados diferentes →
   `409 idempotency_conflict`; sem chave, o Pay deriva uma estável da
   cobrança. **Retry após `failed` pede chave nova** — o Booking deriva
   `booking-refund:{booking}:{pagamento}:{tentativa}` da contagem
@@ -58,7 +58,20 @@ com mensagem clara para o cliente final.
   `message`. Status real: `refunded` (HTTP 200, só com prova do
   provedor), `processing` (HTTP 202) ou `failed` (HTTP 422, com
   `error {code, message}` e o `refund` no corpo — nada foi devolvido;
-  tentar de novo pede chave nova). Consulta:
+  tentar de novo pede chave nova). **Retry automático do Pay
+  (migração `023_refund_retry`)**: desfecho ambíguo/transitório do
+  provedor (rede, 5xx, 429, 400/404/409/422 sem prova terminal,
+  resposta vazia, mistura failed+processing) nunca vira `failed`
+  definitivo — fica `processing` com saldo retido e o worker do Pay
+  retenta na mesma linha/chave (reconcilia antes de re-POST, backoff
+  30s/1m/2m/5m/15m/30m/1h com jitter, respeitando `Retry-After`;
+  teto de 24h, depois fila manual sem liberar o saldo). `failed`
+  terminal do provedor também retenta até 3x espaçado antes de
+  declarar `failed`. Ou seja: `processing` pode fechar sozinho em
+  `refunded`/`failed` sem nova chamada do Booking — polling/webhook
+  seguem valendo; replay com a mesma chave devolve a linha atual
+  (inclusive `refunded` se já fechou). `refund` traz ainda
+  `next_attempt_at` e `manual_review`. Consulta:
   `GET /v1/charges/{id}/refund` ou `GET /v1/refunds/{refund_id|rfd_...}`
   (escopo `payments:read`, HTTP 200, reconcilia com o provedor) e
   `GET /v1/charges/{id}` também traz `refund`/`refund_status`.
@@ -253,7 +266,7 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
 A divisão é congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
 refund_pending → reversed`, ou de volta a `paid` se o estorno falhar).
-Migrações `015_booking_charges`, `022_charge_refunds` e
+Migrações `015_booking_charges`, `022_charge_refunds`, `023_refund_retry` e
 `016_z2pay_recipients_balance_withdrawals` e
 `017_recipient_reserves_salary`, aplicadas no start.
 

@@ -7,9 +7,12 @@
 //   antes de qualquer chamada ao provedor.
 // - Status real do estorno: processing | refunded | failed. Nunca
 //   "refunded" sem prova do provedor (resposta síncrona, webhook
-//   assinado ou consulta); falha/recusa do provedor é failed, não
-//   processing eterno; erro de rede/timeout é processing (desfecho
-//   desconhecido, reconcilia repetindo com a mesma chave).
+//   assinado ou consulta). Ambíguo/transitório (rede, timeout, 5xx,
+//   429, 400/404/409/422 sem prova terminal, lista vazia, mistura
+//   failed+processing) é processing com hold mantido e retry seguro
+//   na mesma linha/chave — nunca failed definitivo preso no replay.
+//   failed só com prova terminal e zero devolvido (ou parcial com o
+//   restante terminalmente falho, hold mantido).
 // - A divisão (split) fica retida (refund_pending) desde o pedido:
 //   saldo em estorno não é sacável. Confirmado, reverte tudo (pode
 //   negativar quem já sacou — futuros créditos compensam e saque/
@@ -97,46 +100,158 @@ export function extractProviderRefunds(data) {
 
 /**
  * Classifica os reembolsos do provedor para um estorno integral de
- * amountMinor. refunded só com a soma devolvida cobrindo o total;
- * failed/refused sem devolução é falha definitiva; falha com parte
- * já devolvida é failed parcial (a retenção do saldo permanece e uma
- * nova chave estorna o restante — o provedor só devolve o que falta).
+ * amountMinor. A soma devolvida é por rfd_ distinto (o mesmo rfd_
+ * repetido conta uma vez). refunded só com a soma cobrindo o total;
+ * failed só quando TODOS os rfd_ estão terminais (failed/refused)
+ * — mistura com processing/pending/desconhecido segue processing,
+ * porque o que está em andamento ainda pode devolver. Lista vazia
+ * é ambígua (o POST pode ter criado sem responder): processing.
+ * Falha terminal com parte já devolvida é failed parcial (hold
+ * permanece; o retry pede só o restante).
  */
 export function classifyProviderRefunds(refunds, amountMinor) {
-  const list = (Array.isArray(refunds) ? refunds : []).map((r) => ({
-    id: typeof r?.id === "string" ? r.id : null,
-    status: String(r?.status ?? "").trim().toLowerCase() || null,
-    amountMinor: Number.isInteger(r?.amount) ? r.amount : null,
-  }));
+  const byId = new Map();
+  for (const r of Array.isArray(refunds) ? refunds : []) {
+    if (!r || typeof r !== "object") continue;
+    const entry = {
+      id: typeof r.id === "string" && r.id ? r.id : null,
+      status: String(r.status ?? "").trim().toLowerCase() || null,
+      amountMinor: Number.isInteger(r.amount) ? r.amount
+        : Number.isInteger(r.amountMinor) ? r.amountMinor : null,
+    };
+    if (entry.id) byId.set(entry.id, entry); // última leitura do rfd_ prevalece
+    else byId.set(`sem-id-${byId.size}`, entry);
+  }
+  const list = [...byId.values()];
   const providerRefundIds = list.map((r) => r.id).filter(Boolean);
   const providerStatus = list.map((r) => r.status).filter(Boolean).join(",") || null;
   const refundedMinor = list
     .filter((r) => r.status === "refunded")
     .reduce((sum, r) => sum + (r.amountMinor ?? 0), 0);
-  const base = { providerRefundIds, providerStatus, refundedMinor };
+  const details = list.filter((r) => r.id).map((r) => ({
+    id: r.id, status: r.status, amount_minor: r.amountMinor,
+  }));
+  const base = { providerRefundIds, providerStatus, refundedMinor,
+    providerRefundDetails: details };
   if (!list.length)
-    return { ...base, status: "failed", code: "refund_provider_invalid_response",
-      message: "O provedor não confirmou nenhum estorno para esta cobrança. Nada foi devolvido; tente novamente com uma nova chave de idempotência." };
-  if (list.every((r) => r.status === "refunded") &&
-      (amountMinor == null || refundedMinor >= amountMinor))
+    return { ...base, status: "processing", retryable: true,
+      code: "refund_confirmation_pending",
+      message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido e a confirmação será repetida automaticamente sem duplicar." };
+  if (amountMinor != null && refundedMinor >= amountMinor)
     return { ...base, status: "refunded", code: null,
       message: "Estorno concluído: o valor foi devolvido ao cliente pelo mesmo meio de pagamento." };
-  if (list.some((r) => PROVIDER_FAILED.has(r.status))) {
-    if (refundedMinor > 0)
-      return { ...base, status: "failed", code: "refund_partial_failed", partial: true,
-        message: "Parte do valor foi devolvida, mas o restante do estorno falhou no provedor. O saldo segue retido; tente novamente com uma nova chave de idempotência para estornar o restante." };
-    return { ...base, status: "failed", code: "refund_refused",
-      message: "O estorno foi recusado pelo provedor de pagamento. Nada foi devolvido ao cliente e o saldo foi liberado de volta." };
+  if (list.every((r) => r.status === "refunded")) {
+    // Todos devolvidos mas soma abaixo do total (ou valor ausente):
+    // parcial/ambíguo, nunca fecha nem falha o integral.
+    if (amountMinor == null && refundedMinor > 0)
+      return { ...base, status: "refunded", code: null,
+        message: "Estorno concluído: o valor foi devolvido ao cliente pelo mesmo meio de pagamento." };
+    return { ...base, status: "processing", retryable: true, partial: refundedMinor > 0,
+      code: "refund_partial_processing",
+      message: "Parte do valor já foi devolvida e o restante do estorno segue em andamento. O saldo continua retido." };
   }
-  if (list.some((r) => r.status === "awaiting_bank_details"))
-    return { ...base, status: "processing", code: "refund_awaiting_bank_details",
-      message: "Estorno em andamento: aguardando os dados bancários do cliente para devolver o valor do boleto. O saldo segue retido." };
-  if (list.some((r) => PROVIDER_PROCESSING.has(r.status)) ||
-      refundedMinor > 0 || list.some((r) => r.status && !PROVIDER_FAILED.has(r.status)))
-    return { ...base, status: "processing", code: "refund_processing",
-      message: "Estorno em processamento no provedor. O saldo segue retido até a confirmação; consulte o status do estorno." };
-  return { ...base, status: "processing", code: "refund_confirmation_pending",
-    message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido; repita a consulta com a mesma chave de idempotência." };
+  const inFlight = list.some((r) =>
+    PROVIDER_PROCESSING.has(r.status) || !r.status ||
+    (r.status !== "refunded" && !PROVIDER_FAILED.has(r.status)));
+  if (inFlight) {
+    const awaiting = list.some((r) => r.status === "awaiting_bank_details");
+    return { ...base, status: "processing", retryable: true,
+      partial: refundedMinor > 0,
+      code: awaiting ? "refund_awaiting_bank_details" : "refund_processing",
+      message: awaiting
+        ? "Estorno em andamento: aguardando os dados bancários do cliente para devolver o valor do boleto. O saldo segue retido."
+        : "Estorno em processamento no provedor. O saldo segue retido até a confirmação." };
+  }
+  // Restou só refunded + failed/refused terminais.
+  if (refundedMinor > 0)
+    return { ...base, status: "failed", retryable: true, partial: true,
+      code: "refund_partial_failed",
+      message: "Parte do valor foi devolvida, mas o restante do estorno falhou no provedor. O saldo segue retido e o restante será tentado novamente automaticamente." };
+  return { ...base, status: "failed", retryable: true,
+    code: "refund_refused",
+    message: "O estorno foi recusado pelo provedor de pagamento. Nada foi devolvido ao cliente." };
+}
+
+// ---------------------------------------------------------------------------
+// Retry seguro do estorno (worker em charges.js)
+// ---------------------------------------------------------------------------
+
+/** Backoff entre tentativas automáticas (segundos), com jitter ±20%. */
+export const REFUND_RETRY_BACKOFF_SECONDS = [30, 60, 120, 300, 900, 1800, 3600];
+/** Teto do retry automático ambíguo/transitório: 24h, depois fila manual. */
+export const REFUND_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** failed terminal retryável: no máximo 3 novas tentativas espaçadas. */
+export const REFUND_FAILED_MAX_RETRIES = 3;
+/** Erros que nunca adianta repetir sozinho: para e alerta (manual). */
+export const REFUND_NON_RETRYABLE_CODES = new Set([
+  "refund_provider_charge_missing", "refund_not_refundable",
+  "chargeback", "invalid_transition",
+]);
+
+/**
+ * Delay da próxima tentativa. retryAfterSeconds do provedor (429)
+ * prevalece se maior; jitter evita rajada sincronizada. random é
+ * injetável p/ teste determinístico.
+ */
+export function refundRetryDelaySeconds(retryCount, retryAfterSeconds, random = Math.random) {
+  const idx = Math.min(Math.max(Number(retryCount) || 0, 0),
+    REFUND_RETRY_BACKOFF_SECONDS.length - 1);
+  const base = REFUND_RETRY_BACKOFF_SECONDS[idx];
+  const jittered = Math.round(base * (0.8 + 0.4 * Math.min(Math.max(random(), 0), 1)));
+  const floor = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+    ? Math.ceil(retryAfterSeconds) : 0;
+  return Math.max(jittered, floor, 5);
+}
+
+/**
+ * Decide o destino de um desfecho não-refunded:
+ * - "retry": processing, hold mantido, next_attempt_at agendado;
+ * - "manual": janela de 24h esgotada ou erro não-retryável — fila
+ *   manual, hold mantido, sem liberar saldo;
+ * - "failed": prova terminal e retries de failed esgotados — só aí
+ *   failed definitivo (hold libera apenas se zero devolvido total).
+ * outcome.retryable=false / código não-retryável => manual direto,
+ * salvo prova terminal zero (failed imediato, ex.: sem transação).
+ */
+export function refundRetryDecision({ outcome, retryCount = 0, now = Date.now(),
+  deadlineAt = null }) {
+  const code = outcome?.code ?? null;
+  if (outcome?.status === "refunded") return { action: "done" };
+  const terminalFailed = outcome?.status === "failed";
+  if (REFUND_NON_RETRYABLE_CODES.has(code) || outcome?.retryable === false)
+    return terminalFailed && !(Number(outcome?.refundedMinor) > 0)
+      ? { action: "failed", reason: "non_retryable" }
+      : { action: "manual", reason: "non_retryable" };
+  if (terminalFailed && retryCount >= REFUND_FAILED_MAX_RETRIES)
+    return { action: "failed", reason: "failed_retries_exhausted" };
+  if (deadlineAt != null && now >= deadlineAt)
+    return terminalFailed
+      ? { action: "failed", reason: "window_exhausted" }
+      : { action: "manual", reason: "window_exhausted" };
+  return { action: "retry",
+    delaySeconds: refundRetryDelaySeconds(retryCount, outcome?.retryAfterSeconds) };
+}
+
+/** Mescla detalhes por rfd_ (última leitura prevalece), sem duplicar soma. */
+export function mergeProviderRefundDetails(existing, incoming) {
+  const byId = new Map();
+  for (const list of [existing, incoming])
+    for (const d of Array.isArray(list) ? list : [])
+      if (d && typeof d.id === "string" && d.id)
+        byId.set(d.id, {
+          id: d.id,
+          status: typeof d.status === "string" ? d.status : null,
+          amount_minor: Number.isInteger(d.amount_minor) ? d.amount_minor
+            : Number.isInteger(d.amount) ? d.amount : null,
+        });
+  return [...byId.values()];
+}
+
+/** Soma devolvida por rfd_ distinto a partir dos detalhes gravados. */
+export function refundedMinorFromDetails(details) {
+  return mergeProviderRefundDetails([], details)
+    .filter((d) => d.status === "refunded")
+    .reduce((sum, d) => sum + (d.amount_minor ?? 0), 0);
 }
 
 /** Mensagem em português do estado gravado do estorno. */
@@ -146,7 +261,11 @@ export function refundMessage(refund) {
   if (refund.status === "refunded")
     return "Estorno concluído: o valor foi devolvido ao cliente pelo mesmo meio de pagamento e a divisão de saldos foi revertida.";
   if (refund.status === "failed")
-    return "O estorno falhou e nada foi devolvido ao cliente. Tente novamente com uma nova chave de idempotência.";
+    return Number(refund.refunded_amount_minor ?? 0) > 0
+      ? "Parte do valor foi devolvida, mas o restante do estorno falhou. O saldo segue retido para nova tentativa."
+      : "O estorno falhou e nada foi devolvido ao cliente. Tente novamente com uma nova chave de idempotência.";
+  if (refund.manual_queue_at)
+    return "O estorno aguarda revisão manual: ainda não foi possível confirmar o desfecho no provedor. O saldo segue retido (não sacável).";
   return "Estorno em processamento no provedor. O saldo da divisão segue retido (não sacável) até a confirmação.";
 }
 
@@ -166,6 +285,9 @@ export function publicRefund(row) {
     failure_code: row.status === "failed" ? (row.failure_code ?? null) : null,
     message: refundMessage(row),
     attempts: Number(row.attempts ?? 0),
+    next_attempt_at: row.next_attempt_at
+      ? new Date(row.next_attempt_at).toISOString() : null,
+    manual_review: Boolean(row.manual_queue_at),
     requested_at: row.created_at ? new Date(row.created_at).toISOString() : null,
     completed_at: row.completed_at ? new Date(row.completed_at).toISOString() : null,
   };

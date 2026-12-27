@@ -68,7 +68,22 @@ test("classificação: refunded só cobrindo o total; refused/failed é falha", 
     [{ id: "rfd_1", status: "awaiting_bank_details", amount: 10000 }], 10000);
   assert.equal(boleto.status, "processing");
   assert.match(boleto.message, /dados bancários/);
-  assert.equal(classifyProviderRefunds([], 10000).status, "failed");
+  // Lista vazia é ambígua: processing retryable, nunca failed preso.
+  const empty = classifyProviderRefunds([], 10000);
+  assert.equal(empty.status, "processing");
+  assert.equal(empty.retryable, true);
+  // Mistura failed+processing segue processing (o em andamento pode devolver).
+  assert.equal(classifyProviderRefunds([
+    { id: "rfd_1", status: "failed", amount: 6000 },
+    { id: "rfd_2", status: "processing", amount: 4000 },
+  ], 10000).status, "processing");
+  // Mesmo rfd_ repetido conta uma vez na soma.
+  const dup = classifyProviderRefunds([
+    { id: "rfd_1", status: "refunded", amount: 4000 },
+    { id: "rfd_1", status: "refunded", amount: 4000 },
+  ], 10000);
+  assert.equal(dup.refundedMinor, 4000);
+  assert.equal(dup.status, "processing");
 });
 
 test("resposta da Z2PAY: processResults prevalece sobre refunds inicial", () => {
@@ -132,22 +147,27 @@ test("provider: 409 reconcilia; rede desconhecida fica processing retido", async
     }
     return { status: 200, data: { id: "txn_1", status: "paid" } };
   } });
+  // 409 com transação ainda paid é transitório: processing retryable
+  // com http persistível, nunca failed definitivo na 1ª tentativa.
   const nr = await notRefundable.refundCharge({ charge });
-  assert.equal(nr.status, "failed");
-  assert.equal(nr.code, "refund_not_refundable");
+  assert.equal(nr.status, "processing");
+  assert.equal(nr.retryable, true);
+  assert.equal(nr.providerHttpStatus, 409);
   const network = getChargeProvider(z2payEnv, { request: async () => {
     throw new Error("timeout");
   } });
   const n = await network.refundCharge({ charge });
   assert.equal(n.status, "processing");
   assert.equal(n.code, "refund_confirmation_pending");
-  assert.match(n.message, /mesma chave de idempotência/);
+  assert.match(n.message, /repetida automaticamente sem duplicar/);
   const missing = getChargeProvider(z2payEnv, { request: async () => {
     throw new Error("não deveria chamar");
   } });
-  assert.equal((await missing.refundCharge({
+  const missingOutcome = await missing.refundCharge({
     charge: { id: "c", provider_charge_id: null, amount_minor: "100" },
-  })).status, "failed");
+  });
+  assert.equal(missingOutcome.status, "failed");
+  assert.equal(missingOutcome.retryable, false);
 });
 
 test("provider: consulta GET /refunds/:id reconcilia processing", async () => {

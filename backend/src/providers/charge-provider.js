@@ -68,7 +68,7 @@ function sandboxProvider() {
       return {
         status: "refunded", refunded: true, pending: false, simulated: true,
         providerRefundIds: [], providerStatus: "refunded",
-        refundedMinor: Number(charge.amount_minor ?? 0), code: null,
+        refundedMinor: Number(charge.amount_minor ?? 0), code: null, providerHttpStatus: null,
         message: "Estorno concluído no sandbox (simulado, sem dinheiro real).",
       };
     },
@@ -76,7 +76,7 @@ function sandboxProvider() {
       return {
         status: "refunded", refunded: true, pending: false, simulated: true,
         providerRefundIds: [], providerStatus: "refunded",
-        refundedMinor: null, code: null, message: null,
+        refundedMinor: null, code: null, message: null, providerHttpStatus: null,
       };
     },
   };
@@ -174,13 +174,17 @@ function z2payProvider(env, deps) {
     },
     /**
      * POST /transactions/:id/refund {reason} (obrigatório na Z2PAY),
-     * Idempotency-Key estável por tentativa gravada no Pay: repetir a
-     * mesma tentativa nunca cria segundo estorno. Devolve o desfecho
-     * classificado (refunds-core) em vez de fingir: refunded só com a
-     * soma devolvida cobrindo a cobrança; failed/refused é falha
-     * definitiva; pending/processing/awaiting_bank_details segue em
-     * andamento (webhook refund.* ou consulta reconcilia); erro de
-     * rede/5xx é desfecho desconhecido = processing retido.
+     * Idempotency-Key estável da LINHA do estorno: repetir a mesma
+     * linha nunca cria segundo estorno. Desfecho classificado
+     * (refunds-core), nunca fingido:
+     * - refunded só com soma por rfd_ cobrindo o restante;
+     * - failed só com prova terminal (todos os rfd_ failed/refused,
+     *   ou transação terminal não-estornável) — e ainda assim o
+     *   chamador retenta até 3x antes de declarar failed;
+     * - ambíguo/transitório (rede, timeout, 5xx, 429, 400/404/422,
+     *   409 sem prova terminal, lista vazia, failed+processing) é
+     *   processing retryable com hold mantido; http/code/Retry-After
+     *   vão no outcome p/ persistir e agendar sem martelar.
      */
     async refundCharge({ charge, reason, idempotencyKey, amountMinor: expectedMinor }) {
       // expectedMinor = restante a devolver (retry após devolução
@@ -189,7 +193,9 @@ function z2payProvider(env, deps) {
       if (!charge.provider_charge_id)
         return {
           status: "failed", refunded: false, pending: false, simulated: false,
+          retryable: false,
           providerRefundIds: [], providerStatus: null, refundedMinor: 0,
+          providerHttpStatus: null,
           code: "refund_provider_charge_missing",
           message: "Esta cobrança não tem transação no provedor para estornar. Nada foi devolvido ao cliente.",
         };
@@ -202,47 +208,31 @@ function z2payProvider(env, deps) {
           idempotencyKey: idempotencyKey ?? `refund:${charge.id}`,
         });
       } catch (error) {
-        // 409 = nada estornável (nada pago ou tudo já estornado):
-        // reconcilia pelo status da transação antes de declarar falha.
-        if (error.status === 409) {
-          const txnStatus = await request({
-            method: "GET",
-            path: `/transactions/${encodeURIComponent(charge.provider_charge_id)}`,
-          }).then((r) => {
-            const txn = r.data?.data ?? r.data;
-            return typeof txn?.status === "string" ? txn.status : null;
-          }).catch(() => null);
-          if (txnStatus === "refunded")
-            return {
-              status: "refunded", refunded: true, pending: false, simulated: false,
-              providerRefundIds: [], providerStatus: txnStatus,
-              refundedMinor: amountMinor, code: null,
-              message: "Estorno concluído: o valor já havia sido devolvido ao cliente pelo provedor.",
-            };
-          return {
-            status: "failed", refunded: false, pending: false, simulated: false,
-            providerRefundIds: [], providerStatus: txnStatus, refundedMinor: 0,
-            code: "refund_not_refundable",
-            message: "O provedor informou que não há pagamento estornável nesta cobrança. Nada foi devolvido ao cliente.",
-          };
-        }
-        if ([400, 404, 422].includes(error.status) ||
-            ["Z2PAY_DISABLED", "Z2PAY_NOT_CONFIGURED"].includes(error.code))
-          return {
-            status: "failed", refunded: false, pending: false, simulated: false,
-            providerRefundIds: [], providerStatus: null, refundedMinor: 0,
-            code: error.code ?? "refund_refused",
-            message: "Não foi possível estornar agora: o provedor recusou o pedido. Nada foi devolvido ao cliente; tente novamente com uma nova chave de idempotência.",
-          };
-        // Rede/timeout/5xx: o estorno pode ter sido criado. Não finge
-        // falha nem sucesso — processing, saldo retido, e repetir com
-        // a mesma chave reconcilia sem duplicar.
-        return {
-          status: "processing", refunded: false, pending: true, simulated: false,
-          providerRefundIds: [], providerStatus: null, refundedMinor: 0,
-          code: "refund_confirmation_pending",
-          message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido; repita com a mesma chave de idempotência para reconciliar sem duplicar.",
+        const http = Number.isInteger(error.status) ? error.status : null;
+        const base = {
+          refunded: false, simulated: false, providerRefundIds: [],
+          providerStatus: null, refundedMinor: 0, providerHttpStatus: http,
+          providerErrorCode: typeof error.code === "string" ? error.code : null,
+          retryAfterSeconds: error.retryAfterSeconds ?? null,
         };
+        // 409 = nada estornável NESTE instante (já estornado, em
+        // andamento ou ainda não liberado): reconcilia a transação
+        // antes de qualquer conclusão — 409 sozinho não é falha.
+        if (http === 409) {
+          const state = await this.fetchChargeRefundState(
+            charge.provider_charge_id, amountMinor).catch(() => null);
+          if (state?.outcome) return { ...base, ...state.outcome,
+            providerHttpStatus: http, providerErrorCode: base.providerErrorCode };
+          return { ...base, status: "processing", pending: true, retryable: true,
+            code: "refund_confirmation_pending",
+            message: "O provedor ainda não confirmou o estorno desta cobrança. O saldo segue retido e a confirmação será repetida automaticamente sem duplicar." };
+        }
+        // 400/404/422/429/5xx/rede/config: transitório ou ambíguo.
+        // Nada vira failed definitivo aqui; o worker retenta na
+        // mesma linha/chave respeitando Retry-After/backoff.
+        return { ...base, status: "processing", pending: true, retryable: true,
+          code: http === 429 ? "refund_rate_limited" : "refund_confirmation_pending",
+          message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido e a confirmação será repetida automaticamente sem duplicar." };
       }
       const outcome = classifyProviderRefunds(
         extractProviderRefunds(response.data), amountMinor);
@@ -251,6 +241,8 @@ function z2payProvider(env, deps) {
         refunded: outcome.status === "refunded",
         pending: outcome.status === "processing",
         simulated: false,
+        providerHttpStatus: Number.isInteger(response.status) ? response.status : null,
+        retryAfterSeconds: response.retryAfterSeconds ?? null,
       };
     },
     /** GET /refunds/:id — reconcilia estorno em processamento. */
@@ -268,7 +260,56 @@ function z2payProvider(env, deps) {
         refunded: outcome.status === "refunded",
         pending: outcome.status === "processing",
         simulated: false,
+        providerHttpStatus: Number.isInteger(response.status) ? response.status : null,
+        retryAfterSeconds: response.retryAfterSeconds ?? null,
       };
+    },
+    /**
+     * Reconciliação antes de re-POST: GET /transactions/:id.
+     * outcome != null só com prova (refunded integral, rfd_ em
+     * andamento/terminal embutido, transação terminal). Sem prova
+     * (paid sem rfd_ visível) outcome=null: nada criado é o caso
+     * provável e re-POST com a MESMA chave da linha é seguro.
+     */
+    async fetchChargeRefundState(providerChargeId, amountMinor) {
+      const response = await request({
+        method: "GET",
+        path: `/transactions/${encodeURIComponent(providerChargeId)}`,
+      });
+      const txn = response.data?.data ?? response.data;
+      const txnStatus = typeof txn?.status === "string"
+        ? txn.status.trim().toLowerCase() : null;
+      const http = Number.isInteger(response.status) ? response.status : null;
+      const embedded = extractProviderRefunds(response.data);
+      if (embedded.length) {
+        const outcome = classifyProviderRefunds(embedded, amountMinor);
+        return { txnStatus, outcome: { ...outcome,
+          refunded: outcome.status === "refunded",
+          pending: outcome.status === "processing",
+          simulated: false, providerHttpStatus: http } };
+      }
+      if (txnStatus === "refunded")
+        return { txnStatus, outcome: {
+          status: "refunded", refunded: true, pending: false, simulated: false,
+          providerRefundIds: [], providerStatus: txnStatus,
+          refundedMinor: amountMinor, code: null, providerHttpStatus: http,
+          message: "Estorno concluído: o valor já havia sido devolvido ao cliente pelo provedor." } };
+      if (txnStatus === "partially_refunded")
+        return { txnStatus, outcome: {
+          status: "processing", refunded: false, pending: true, simulated: false,
+          retryable: true, partial: true,
+          providerRefundIds: [], providerStatus: txnStatus, refundedMinor: 0,
+          code: "refund_partial_processing", providerHttpStatus: http,
+          message: "Parte do valor já foi devolvida e o restante do estorno segue em andamento. O saldo continua retido." } };
+      if (["cancelled", "canceled", "failed", "expired", "charged_back", "chargeback"]
+          .includes(txnStatus))
+        return { txnStatus, outcome: {
+          status: "failed", refunded: false, pending: false, simulated: false,
+          retryable: false,
+          providerRefundIds: [], providerStatus: txnStatus, refundedMinor: 0,
+          code: "refund_not_refundable", providerHttpStatus: http,
+          message: "O provedor informou que não há pagamento estornável nesta cobrança. Nada foi devolvido ao cliente." } };
+      return { txnStatus, outcome: null };
     },
     /** Consulta p/ polling/reconciliação: GET /transactions/:id. */
     async fetchChargeStatus(providerChargeId) {

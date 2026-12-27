@@ -6,6 +6,15 @@
 // aqui só o transporte, sem adivinhar caminho.
 const DEFAULT_TIMEOUT_MS = 15000;
 
+/** Retry-After (segundos ou data HTTP) -> segundos, ou null. */
+export function parseRetryAfterSeconds(value, now = Date.now()) {
+  if (value == null) return null;
+  const text = String(value).trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
+}
+
 export async function z2payRequest({
   method = "GET", path, body, idempotencyKey,
   timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, fetchImpl = fetch,
@@ -61,9 +70,14 @@ export async function z2payRequest({
       data?.code || `Z2PAY_HTTP_${response.status}`;
     error.status = response.status;
     error.details = data;
+    // 429/503: quem chama agenda pelo Retry-After, nunca descarta.
+    error.retryAfterSeconds = parseRetryAfterSeconds(
+      response.headers?.get?.("retry-after"));
     throw error;
   }
-  return { status: response.status, data };
+  return { status: response.status, data,
+    retryAfterSeconds: parseRetryAfterSeconds(
+      response.headers?.get?.("retry-after")) };
 }
 
 export function getZ2PayReadiness(env = process.env) {

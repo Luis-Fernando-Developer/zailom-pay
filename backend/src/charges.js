@@ -21,8 +21,9 @@ import {
 } from "./payment-methods.js";
 import { z2payRequest } from "./providers/z2pay.js";
 import {
-  classifyProviderRefunds, publicRefund, refundMessage, refundRequestHash,
-  validateRefundInput,
+  classifyProviderRefunds, mergeProviderRefundDetails, publicRefund,
+  refundedMinorFromDetails, refundMessage, refundRequestHash,
+  refundRetryDecision, validateRefundInput, REFUND_RETRY_WINDOW_MS,
 } from "./refunds-core.js";
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -169,6 +170,8 @@ export async function transitionCharge(pool, product, chargeId, toStatus, source
           `update public.zp_charge_refunds
               set status='refunded', refunded_amount_minor=amount_minor,
                   failure_code=null, failure_message=null,
+                  next_attempt_at=null, lease_owner=null, lease_expires_at=null,
+                  manual_queue_at=null,
                   completed_at=coalesce(completed_at,now()), updated_at=now()
             where charge_id=$1
               and (status='processing'
@@ -179,6 +182,7 @@ export async function transitionCharge(pool, product, chargeId, toStatus, source
           `update public.zp_charge_refunds
               set status='failed', failure_code='chargeback',
                   failure_message='O pagamento sofreu chargeback no provedor; a divisão de saldos foi revertida.',
+                  next_attempt_at=null, lease_owner=null, lease_expires_at=null,
                   completed_at=coalesce(completed_at,now()), updated_at=now()
             where charge_id=$1 and status='processing'`,
           [chargeId]);
@@ -291,7 +295,10 @@ const REFUND_COLUMNS = `id, charge_id, product_id, environment, idempotency_key,
   request_hash, amount_minor::text, currency, reason, status, provider_code,
   provider_refund_ids, provider_status, refunded_amount_minor::text,
   failure_code, failure_message, attempts, last_attempt_at, completed_at,
-  created_at, updated_at`;
+  created_at, updated_at, provider_idempotency_key, provider_refund_details,
+  provider_http_status, last_error_code, last_error_message, retry_count,
+  next_attempt_at, retry_deadline_at, lease_owner, lease_expires_at,
+  manual_queue_at`;
 
 const CHARGE_STATUS_PT = {
   pending: "aguardando pagamento", paid: "paga", refunded: "estornada",
@@ -347,9 +354,12 @@ async function holdSplitForRefund(client, charge) {
 
 /**
  * Cria (ou devolve) a tentativa de estorno numa transação, já com a
- * divisão retida. Mesma chave + mesmo conteúdo = replay; mesma chave
- * + outro conteúdo = 409; estorno vivo com outra chave = devolve o
- * existente. Cobrança já estornada devolve refunded sem nova chamada.
+ * divisão retida. Mesma chave + mesmo conteúdo = replay da MESMA
+ * linha (inclusive failed com retry agendado: o worker retenta nela,
+ * replay não fica preso nem duplica); mesma chave + outro conteúdo
+ * = 409; estorno vivo ou failed-com-retry com outra chave = devolve
+ * o existente. Cobrança já estornada devolve refunded sem nova
+ * chamada — mesmo se a chave apontava p/ uma tentativa failed.
  */
 async function claimRefund(pool, product, chargeRef, input) {
   let idempotencyKey = null, requestHash = null;
@@ -375,48 +385,87 @@ async function claimRefund(pool, product, chargeRef, input) {
       `select ${REFUND_COLUMNS} from public.zp_charge_refunds
         where product_id = $1 and environment = $2 and idempotency_key = $3`,
       [product.id, product.environment, idempotencyKey]);
-    if (byKey.rowCount) {
-      if (byKey.rows[0].request_hash !== requestHash)
-        throw new ChargeError(
-          "Esta chave de idempotência já foi usada com dados diferentes.",
-          409, "idempotency_conflict");
-      await client.query("commit");
-      return { charge, refund: byKey.rows[0], replay: true };
-    }
+    if (byKey.rowCount && byKey.rows[0].request_hash !== requestHash)
+      throw new ChargeError(
+        "Esta chave de idempotência já foi usada com dados diferentes.",
+        409, "idempotency_conflict");
     if (charge.status === "refunded") {
+      // Replay devolve refunded: fecha processing órfão e nunca
+      // devolve o failed antigo de uma cobrança já estornada.
+      await client.query(
+        `update public.zp_charge_refunds
+            set status='refunded', refunded_amount_minor=amount_minor,
+                failure_code=null, failure_message=null, next_attempt_at=null,
+                lease_owner=null, lease_expires_at=null, manual_queue_at=null,
+                completed_at=coalesce(completed_at,now()), updated_at=now()
+          where charge_id=$1 and status='processing'`, [charge.id]);
+      const done = await client.query(
+        `select ${REFUND_COLUMNS} from public.zp_charge_refunds
+          where charge_id=$1 and status='refunded'
+          order by created_at desc limit 1`, [charge.id]);
+      if (done.rowCount) {
+        await client.query("commit");
+        return { charge, refund: done.rows[0], replay: true };
+      }
+      if (byKey.rowCount) {
+        const updated = await client.query(
+          `update public.zp_charge_refunds
+              set status='refunded', refunded_amount_minor=amount_minor,
+                  failure_code=null, failure_message=null, next_attempt_at=null,
+                  lease_owner=null, lease_expires_at=null, manual_queue_at=null,
+                  completed_at=coalesce(completed_at,now()), updated_at=now()
+            where id=$1 returning ${REFUND_COLUMNS}`, [byKey.rows[0].id]);
+        await client.query("commit");
+        return { charge, refund: updated.rows[0], replay: true };
+      }
+      const refundId = randomUUID();
       const inserted = await client.query(
         `insert into public.zp_charge_refunds
-           (charge_id, product_id, environment, idempotency_key, request_hash,
+           (id, charge_id, product_id, environment, idempotency_key, request_hash,
             amount_minor, currency, reason, status, provider_code,
-            refunded_amount_minor, completed_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,'refunded',$9,$6,now())
+            provider_idempotency_key, refunded_amount_minor, completed_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'refunded',$10,$11,$7,now())
          returning ${REFUND_COLUMNS}`,
-        [charge.id, product.id, product.environment, idempotencyKey, requestHash,
-         amountMinor, charge.currency, input.reason, charge.provider_code]);
+        [refundId, charge.id, product.id, product.environment, idempotencyKey,
+         requestHash, amountMinor, charge.currency, input.reason,
+         charge.provider_code, `refund:${refundId}`]);
       await client.query("commit");
       return { charge, refund: inserted.rows[0], replay: true };
+    }
+    if (byKey.rowCount) {
+      await client.query("commit");
+      return { charge, refund: byKey.rows[0], replay: true };
     }
     if (charge.status !== "paid")
       throw new ChargeError(
         `Só é possível estornar uma cobrança paga. Situação atual: ${CHARGE_STATUS_PT[charge.status] ?? charge.status}. Nada foi devolvido.`,
         409, "invalid_transition");
+    // Vivo (processing/refunded) ou failed com retry automático
+    // agendado: mesma obrigação, devolve a linha existente.
     const live = await client.query(
       `select ${REFUND_COLUMNS} from public.zp_charge_refunds
-        where charge_id = $1 and status in ('processing', 'refunded')
+        where charge_id = $1
+          and (status in ('processing', 'refunded')
+               or (status = 'failed' and next_attempt_at is not null))
         order by created_at desc limit 1`,
       [charge.id]);
     if (live.rowCount) {
       await client.query("commit");
       return { charge, refund: live.rows[0], replay: true };
     }
+    const refundId = randomUUID();
     const inserted = await client.query(
       `insert into public.zp_charge_refunds
-         (charge_id, product_id, environment, idempotency_key, request_hash,
-          amount_minor, currency, reason, status, provider_code)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,'processing',$9)
+         (id, charge_id, product_id, environment, idempotency_key, request_hash,
+          amount_minor, currency, reason, status, provider_code,
+          provider_idempotency_key, next_attempt_at, retry_deadline_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'processing',$10,$11,now(),
+               now() + ($12 || ' milliseconds')::interval)
        returning ${REFUND_COLUMNS}`,
-      [charge.id, product.id, product.environment, idempotencyKey, requestHash,
-       amountMinor, charge.currency, input.reason, charge.provider_code]);
+      [refundId, charge.id, product.id, product.environment, idempotencyKey,
+       requestHash, amountMinor, charge.currency, input.reason,
+       charge.provider_code, `refund:${refundId}`,
+       String(REFUND_RETRY_WINDOW_MS)]);
     await holdSplitForRefund(client, charge);
     await client.query("commit");
     return { charge, refund: inserted.rows[0], replay: false };
@@ -445,13 +494,93 @@ async function claimRefund(pool, product, chargeRef, input) {
 }
 
 /**
- * Grava o desfecho provado do provedor. refunded: cobrança estornada
- * + divisão revertida + webhook charge.refunded, tudo na mesma
- * transação (transitionCharge). failed definitivo: fatias voltam a
- * paid (saldo liberado), salvo devolução parcial — aí a retenção fica
- * e nova chave estorna o restante. processing: só atualiza a prova.
+ * Total já devolvido da cobrança, somando por rfd_ distinto entre
+ * todas as linhas (o mesmo rfd_ em duas linhas conta uma vez).
+ * Linha legada sem detalhes usa refunded_amount_minor, salvo se os
+ * rfd_ dela já aparecem devolvidos nos detalhes de outra linha.
+ */
+async function totalRefundedMinor(client, chargeId) {
+  const rows = await client.query(
+    `select provider_refund_ids, provider_refund_details,
+            refunded_amount_minor::text
+       from public.zp_charge_refunds where charge_id = $1`, [chargeId]);
+  const details = mergeProviderRefundDetails([],
+    rows.rows.flatMap((r) => r.provider_refund_details ?? []));
+  const refundedIds = new Set(details
+    .filter((d) => d.status === "refunded").map((d) => d.id));
+  let total = refundedMinorFromDetails(details);
+  for (const row of rows.rows) {
+    const own = refundedMinorFromDetails(row.provider_refund_details ?? []);
+    const legacy = Number(row.refunded_amount_minor ?? 0);
+    const ids = Array.isArray(row.provider_refund_ids)
+      ? row.provider_refund_ids : [];
+    if (legacy > own && !ids.some((id) => refundedIds.has(id)))
+      total += legacy - own;
+  }
+  return total;
+}
+
+/**
+ * Webhook terminal refund.failed p/ o Booking. O contrato atual só
+ * lista charge.* — enviar tipo novo sem o Booking tratar poderia
+ * quebrar a entrega; por isso só com
+ * ZAILOM_PAY_REFUND_FAILED_WEBHOOK=true (ligar após o handler do
+ * Booking aceitar refund.failed). Envelope igual ao charge.* +
+ * refund {status:failed, failure_code, message}.
+ */
+async function enqueueRefundFailedWebhook(client, product, charge, refund) {
+  if (product.code !== "booking") return null;
+  if (process.env.ZAILOM_PAY_REFUND_FAILED_WEBHOOK !== "true") return null;
+  const event = {
+    id: `evt_${randomUUID()}`,
+    type: "refund.failed",
+    charge: {
+      id: charge.id,
+      external_reference: charge.external_reference,
+      status: charge.status,
+      amount: publicCharge(charge).amount,
+      paid_at: charge.paid_at ? new Date(charge.paid_at).toISOString() : null,
+    },
+    refund: publicRefund(refund),
+  };
+  const saved = await client.query(
+    `insert into public.zp_webhook_deliveries (charge_id, product_code, event_id, event_type, payload)
+     values ($1,'booking',$2,$3,$4::jsonb) returning id,event_id`,
+    [charge.id, event.id, event.type, JSON.stringify(event)]);
+  return saved.rows[0];
+}
+
+/**
+ * Grava o desfecho do provedor na linha do estorno.
+ * - refunded (prova cobrindo o total): cobrança estornada + divisão
+ *   revertida + webhook charge.refunded (transitionCharge).
+ * - ambíguo/transitório ou failed terminal ainda com retry: fica
+ *   processing, hold mantido, next_attempt_at pelo backoff
+ *   (30s,1m,2m,5m,15m,30m,1h + jitter, Retry-After prevalece) e
+ *   erro/http persistidos. failed terminal retenta no máx. 3x.
+ * - janela de 24h esgotada / não-retryável sem prova terminal:
+ *   fila manual (manual_queue_at), hold mantido, alerta em log.
+ * - failed definitivo só com prova terminal e retries esgotados;
+ *   hold libera apenas se o total devolvido (por rfd_) for zero e
+ *   não houver outra linha viva — parcial nunca libera.
  */
 export async function finalizeRefund(pool, product, refundId, outcome, log) {
+  // Parcial disfarçado de refunded não fecha o integral.
+  if (outcome.status === "refunded" && outcome.refundedMinor != null &&
+      outcome.refundedMinor > 0) {
+    const found = await pool.query(
+      `select ${REFUND_COLUMNS} from public.zp_charge_refunds where id = $1`,
+      [refundId]);
+    if (!found.rowCount) throw new ChargeError("Estorno não encontrado.", 404, "refund_not_found");
+    const already = await totalRefundedMinor(pool, found.rows[0].charge_id);
+    const detailsSum = refundedMinorFromDetails(outcome.providerRefundDetails ?? []);
+    const proven = Math.max(already, detailsSum,
+      already + (detailsSum ? 0 : outcome.refundedMinor));
+    if (proven < Number(found.rows[0].amount_minor))
+      outcome = { ...outcome, status: "processing", retryable: true,
+        partial: true, code: "refund_partial_processing",
+        message: "Parte do valor já foi devolvida e o restante do estorno segue em andamento. O saldo continua retido." };
+  }
   if (outcome.status === "refunded") {
     const found = await pool.query(
       `select ${REFUND_COLUMNS} from public.zp_charge_refunds where id = $1`,
@@ -459,19 +588,30 @@ export async function finalizeRefund(pool, product, refundId, outcome, log) {
     if (!found.rowCount) throw new ChargeError("Estorno não encontrado.", 404, "refund_not_found");
     const refund = found.rows[0];
     if (refund.status !== "refunded") {
+      const details = mergeProviderRefundDetails(
+        refund.provider_refund_details, outcome.providerRefundDetails);
+      const ids = [...new Set([
+        ...(refund.provider_refund_ids ?? []),
+        ...(outcome.providerRefundIds ?? []),
+        ...details.map((d) => d.id),
+      ])];
       await pool.query(
         `update public.zp_charge_refunds
             set provider_refund_ids = $2::jsonb,
-                provider_status = coalesce($3, provider_status),
+                provider_refund_details = $3::jsonb,
+                provider_status = coalesce($4, provider_status),
+                provider_http_status = coalesce($5, provider_http_status),
                 updated_at = now()
           where id = $1`,
-        [refundId, JSON.stringify(outcome.providerRefundIds ?? []),
-         outcome.providerStatus ?? null]);
+        [refundId, JSON.stringify(ids), JSON.stringify(details),
+         outcome.providerStatus ?? null, outcome.providerHttpStatus ?? null]);
       await transitionCharge(pool, product, refund.charge_id, "refunded", "provider_webhook", log);
       await pool.query(
         `update public.zp_charge_refunds
             set status='refunded', refunded_amount_minor=amount_minor,
                 failure_code=null, failure_message=null,
+                next_attempt_at=null, lease_owner=null, lease_expires_at=null,
+                manual_queue_at=null, last_error_code=null, last_error_message=null,
                 completed_at=coalesce(completed_at,now()), updated_at=now()
           where id = $1 and status <> 'refunded'`,
         [refundId]);
@@ -483,6 +623,7 @@ export async function finalizeRefund(pool, product, refundId, outcome, log) {
     return { charge, refund: done.rows[0] };
   }
   const client = await pool.connect();
+  let delivery = null;
   try {
     await client.query("begin");
     const locked = await client.query(
@@ -490,41 +631,131 @@ export async function finalizeRefund(pool, product, refundId, outcome, log) {
       [refundId]);
     if (!locked.rowCount) throw new ChargeError("Estorno não encontrado.", 404, "refund_not_found");
     const refund = locked.rows[0];
-    if (refund.status === "processing") {
-      const failed = outcome.status === "failed";
-      const updated = await client.query(
+    // Terminal já gravado não reabre por webhook repetido; failed com
+    // retry agendado (next_attempt_at) ainda aceita desfecho novo.
+    if (refund.status === "refunded" ||
+        (refund.status === "failed" && refund.next_attempt_at == null)) {
+      await client.query("commit");
+      const charge = await findCharge(pool, product, refund.charge_id);
+      return { charge, refund };
+    }
+    const details = mergeProviderRefundDetails(
+      refund.provider_refund_details, outcome.providerRefundDetails);
+    const ids = [...new Set([
+      ...(refund.provider_refund_ids ?? []),
+      ...(outcome.providerRefundIds ?? []),
+      ...details.map((d) => d.id),
+    ])];
+    const ownRefunded = Math.max(
+      refundedMinorFromDetails(details),
+      Number(refund.refunded_amount_minor ?? 0),
+      Number(outcome.refundedMinor ?? 0) > 0 && !details.length
+        ? Number(outcome.refundedMinor) : 0);
+    const deadlineAt = refund.retry_deadline_at
+      ? new Date(refund.retry_deadline_at).getTime()
+      : new Date(refund.created_at).getTime() + REFUND_RETRY_WINDOW_MS;
+    const decision = refundRetryDecision({
+      outcome, retryCount: Number(refund.retry_count ?? 0),
+      now: Date.now(), deadlineAt,
+    });
+    const errorCode = outcome.providerErrorCode ?? outcome.code ?? null;
+    const errorMessage = String(outcome.message ?? "").slice(0, 500) || null;
+    let updated;
+    if (decision.action === "retry") {
+      const nextAt = new Date(Math.min(
+        Date.now() + decision.delaySeconds * 1000,
+        Math.max(deadlineAt, Date.now() + 5000)));
+      updated = await client.query(
         `update public.zp_charge_refunds
-            set status = $2,
-                provider_refund_ids = case
-                  when $3::jsonb <> '[]'::jsonb then $3::jsonb
-                  else provider_refund_ids end,
+            set status = 'processing',
+                provider_refund_ids = $2::jsonb,
+                provider_refund_details = $3::jsonb,
                 provider_status = coalesce($4, provider_status),
                 refunded_amount_minor = greatest(refunded_amount_minor, $5),
                 failure_code = $6, failure_message = $7,
-                completed_at = case when $2 = 'failed' then now() else completed_at end,
+                provider_http_status = coalesce($8, provider_http_status),
+                last_error_code = $9, last_error_message = $7,
+                retry_count = retry_count + 1,
+                next_attempt_at = $10,
+                retry_deadline_at = coalesce(retry_deadline_at, $11),
+                lease_owner = null, lease_expires_at = null,
+                manual_queue_at = null, completed_at = null,
                 updated_at = now()
           where id = $1 returning ${REFUND_COLUMNS}`,
-        [refundId, outcome.status,
-         JSON.stringify(outcome.providerRefundIds ?? []),
-         outcome.providerStatus ?? null,
-         Number(outcome.refundedMinor ?? 0),
-         failed || outcome.code ? (outcome.code ?? null) : null,
-         outcome.message ?? null]);
-      const alreadyRefunded = failed && !outcome.partial
-        ? await refundedSoFar(client, refund.charge_id, refundId) : 0;
-      if (failed && !outcome.partial && alreadyRefunded === 0)
+        [refundId, JSON.stringify(ids), JSON.stringify(details),
+         outcome.providerStatus ?? null, ownRefunded,
+         outcome.code ?? null, errorMessage,
+         outcome.providerHttpStatus ?? null, errorCode,
+         nextAt, new Date(deadlineAt)]);
+    } else if (decision.action === "manual") {
+      updated = await client.query(
+        `update public.zp_charge_refunds
+            set status = 'processing',
+                provider_refund_ids = $2::jsonb,
+                provider_refund_details = $3::jsonb,
+                provider_status = coalesce($4, provider_status),
+                refunded_amount_minor = greatest(refunded_amount_minor, $5),
+                failure_code = $6, failure_message = $7,
+                provider_http_status = coalesce($8, provider_http_status),
+                last_error_code = $9, last_error_message = $10,
+                next_attempt_at = null,
+                lease_owner = null, lease_expires_at = null,
+                manual_queue_at = coalesce(manual_queue_at, now()),
+                completed_at = null, updated_at = now()
+          where id = $1 returning ${REFUND_COLUMNS}`,
+        [refundId, JSON.stringify(ids), JSON.stringify(details),
+         outcome.providerStatus ?? null, ownRefunded,
+         outcome.code ?? "refund_manual_review",
+         "O estorno aguarda revisão manual: ainda não foi possível confirmar o desfecho no provedor. O saldo segue retido (não sacável).",
+         outcome.providerHttpStatus ?? null, errorCode, errorMessage]);
+      log?.warn({ refundId, chargeId: refund.charge_id, code: errorCode,
+        httpStatus: outcome.providerHttpStatus ?? null, reason: decision.reason },
+        "Refund moved to manual queue; hold kept");
+    } else { // failed definitivo
+      updated = await client.query(
+        `update public.zp_charge_refunds
+            set status = 'failed',
+                provider_refund_ids = $2::jsonb,
+                provider_refund_details = $3::jsonb,
+                provider_status = coalesce($4, provider_status),
+                refunded_amount_minor = greatest(refunded_amount_minor, $5),
+                failure_code = $6, failure_message = $7,
+                provider_http_status = coalesce($8, provider_http_status),
+                last_error_code = $9, last_error_message = $7,
+                next_attempt_at = null,
+                lease_owner = null, lease_expires_at = null,
+                manual_queue_at = null,
+                completed_at = now(), updated_at = now()
+          where id = $1 returning ${REFUND_COLUMNS}`,
+        [refundId, JSON.stringify(ids), JSON.stringify(details),
+         outcome.providerStatus ?? null, ownRefunded,
+         outcome.code ?? "refund_refused", errorMessage,
+         outcome.providerHttpStatus ?? null, errorCode]);
+      const total = await totalRefundedMinor(client, refund.charge_id);
+      const liveOther = await client.query(
+        `select 1 from public.zp_charge_refunds
+          where charge_id = $1 and id <> $2
+            and (status = 'processing'
+                 or (status = 'failed' and next_attempt_at is not null))
+          limit 1`, [refund.charge_id, refundId]);
+      if (total === 0 && !liveOther.rowCount)
         await client.query(
           `update public.zp_charge_split_entries
               set status = 'paid', updated_at = now()
             where charge_id = $1 and status = 'refund_pending'`,
           [refund.charge_id]);
-      await client.query("commit");
-      const charge = await findCharge(pool, product, refund.charge_id);
-      return { charge, refund: updated.rows[0] };
+      const chargeRow = await findCharge(client, product, refund.charge_id);
+      delivery = await enqueueRefundFailedWebhook(
+        client, product, chargeRow, updated.rows[0]);
+      log?.warn({ refundId, chargeId: refund.charge_id, code: errorCode,
+        httpStatus: outcome.providerHttpStatus ?? null, totalRefundedMinor: total },
+        "Refund failed terminally");
     }
     await client.query("commit");
     const charge = await findCharge(pool, product, refund.charge_id);
-    return { charge, refund };
+    if (delivery) await attemptWebhookDelivery(pool, delivery.id, log)
+      .catch(() => null);
+    return { charge, refund: updated.rows[0] };
   } catch (error) {
     await client.query("rollback").catch(() => {});
     throw error;
@@ -533,82 +764,289 @@ export async function finalizeRefund(pool, product, refundId, outcome, log) {
   }
 }
 
-/**
- * Executa/reconcilia a tentativa no provedor com a chave estável da
- * tentativa gravada (refund:<refund_id>): repetir o POST com a mesma
- * chave do Booking chama o provedor com a mesma chave dele, sem
- * duplicar. Desfecho desconhecido fica processing retido.
- */
-/** Já devolvido em tentativas anteriores (parcial): o retry só pede o restante. */
-async function refundedSoFar(client, chargeId, excludeRefundId) {
-  const result = await client.query(
-    `select coalesce(sum(refunded_amount_minor), 0)::text as total
-       from public.zp_charge_refunds
-      where charge_id = $1 and id <> $2 and status = 'failed'`,
-    [chargeId, excludeRefundId]);
-  return Number(result.rows[0].total);
+// Circuit breaker + token bucket do provedor de estorno: 429 abre o
+// circuito pelo Retry-After/backoff e nenhuma chamada nova sai até
+// fechar; chamadas espaçadas evitam rajada do worker/replay.
+const refundProviderGate = { openUntil: 0, lastCallAt: 0 };
+const REFUND_PROVIDER_MIN_GAP_MS = 200;
+async function waitRefundProviderSlot() {
+  const now = Date.now();
+  const wait = Math.max(0,
+    refundProviderGate.lastCallAt + REFUND_PROVIDER_MIN_GAP_MS - now);
+  if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 5000)));
+  refundProviderGate.lastCallAt = Date.now();
+}
+function noteRefundProviderOutcome(outcome) {
+  if (outcome?.providerHttpStatus === 429 || outcome?.code === "refund_rate_limited") {
+    const seconds = outcome.retryAfterSeconds > 0 ? outcome.retryAfterSeconds : 60;
+    refundProviderGate.openUntil = Math.max(
+      refundProviderGate.openUntil, Date.now() + seconds * 1000);
+  }
 }
 
-async function executeRefund(pool, product, charge, refund, log) {
+const ambiguousOutcome = (error) => ({
+  status: "processing", retryable: true, code: "refund_confirmation_pending",
+  providerRefundIds: [], providerStatus: null, refundedMinor: 0,
+  providerHttpStatus: Number.isInteger(error?.status) ? error.status : null,
+  providerErrorCode: typeof error?.code === "string" ? error.code : null,
+  retryAfterSeconds: error?.retryAfterSeconds ?? null,
+  message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido e a confirmação será repetida automaticamente sem duplicar.",
+});
+
+/**
+ * Executa a linha do estorno com lease (uma execução por vez entre
+ * replay do Booking, polling e worker). Reconcilia ANTES de re-POST:
+ * rfd_ conhecido é consultado; sem rfd_ e já tentado, a transação é
+ * consultada — re-POST só se nada foi criado/provado, sempre na
+ * mesma linha e mesma chave do provedor, pedindo só o restante
+ * (total por rfd_ já devolvido descontado). Antes do horário
+ * agendado (next_attempt_at) ou com lease de outro, devolve a linha
+ * como está, sem chamar o provedor.
+ */
+async function executeRefund(pool, product, charge, refund, log, opts = {}) {
   if (refund.status !== "processing") return { charge, refund };
+  if (charge.status === "refunded")
+    return finalizeRefund(pool, product, refund.id,
+      { status: "refunded", providerRefundIds: refund.provider_refund_ids ?? [],
+        refundedMinor: Number(charge.amount_minor) }, log);
+  const dueAt = refund.next_attempt_at
+    ? new Date(refund.next_attempt_at).getTime() : 0;
+  if (!opts.leaseOwner && dueAt > Date.now()) return { charge, refund };
   const provider = getChargeProvider();
-  if (provider.code !== charge.provider_code)
-    throw new ChargeError(
-      "Estorno indisponível no momento. Tente novamente mais tarde.",
-      503, "charge_provider_not_ready");
-  await pool.query(
-    `update public.zp_charge_refunds
-        set attempts = attempts + 1, last_attempt_at = now(), updated_at = now()
-      where id = $1`,
-    [refund.id]);
-  let outcome;
-  try {
-    const remainingMinor = Math.max(1,
-      Number(charge.amount_minor) - await refundedSoFar(pool, charge.id, refund.id));
-    outcome = await provider.refundCharge({
-      charge, reason: refund.reason, idempotencyKey: `refund:${refund.id}`,
-      amountMinor: remainingMinor,
-    });
-  } catch (error) {
-    outcome = {
-      status: "processing", code: "refund_confirmation_pending",
-      providerRefundIds: [], providerStatus: null, refundedMinor: 0,
-      message: "Ainda não foi possível confirmar o desfecho do estorno no provedor. O saldo segue retido; repita com a mesma chave de idempotência para reconciliar sem duplicar.",
-    };
-    log?.warn({ err: error, refundId: refund.id }, "Refund provider call failed; keeping processing");
+  if (provider.code !== charge.provider_code) {
+    return finalizeRefund(pool, product, refund.id, {
+      status: "processing", retryable: true,
+      code: "charge_provider_not_ready", providerRefundIds: [],
+      providerStatus: null, refundedMinor: 0, providerHttpStatus: null,
+      message: "Estorno aguardando o provedor ficar disponível. O saldo segue retido e a tentativa será repetida automaticamente.",
+    }, log);
   }
+  try {
+    provider.assertUsable(product);
+  } catch {
+    return finalizeRefund(pool, product, refund.id, {
+      status: "processing", retryable: true,
+      code: "charge_provider_not_ready", providerRefundIds: [],
+      providerStatus: null, refundedMinor: 0, providerHttpStatus: null,
+      message: "Estorno aguardando o provedor ficar disponível. O saldo segue retido e a tentativa será repetida automaticamente.",
+    }, log);
+  }
+  if (refundProviderGate.openUntil > Date.now())
+    return finalizeRefund(pool, product, refund.id, {
+      status: "processing", retryable: true, code: "refund_rate_limited",
+      providerRefundIds: refund.provider_refund_ids ?? [],
+      providerStatus: refund.provider_status ?? null, refundedMinor: 0,
+      providerHttpStatus: 429,
+      retryAfterSeconds: Math.ceil(
+        (refundProviderGate.openUntil - Date.now()) / 1000),
+      message: "O provedor pediu uma pausa nas tentativas de estorno. O saldo segue retido e a confirmação será repetida automaticamente sem duplicar.",
+    }, log);
+  // Lease de execução: quem não pega, não executa (sem duplicar).
+  const leaseOwner = opts.leaseOwner ?? randomUUID();
+  const leased = await pool.query(
+    `update public.zp_charge_refunds
+        set lease_owner = $2, lease_expires_at = now() + interval '2 minutes',
+            attempts = attempts + 1, last_attempt_at = now(), updated_at = now()
+      where id = $1 and status = 'processing'
+        and (lease_owner = $2 or lease_expires_at is null
+             or lease_expires_at <= now())
+      returning ${REFUND_COLUMNS}`,
+    [refund.id, leaseOwner]);
+  if (!leased.rowCount) {
+    const current = await pool.query(
+      `select ${REFUND_COLUMNS} from public.zp_charge_refunds where id = $1`,
+      [refund.id]);
+    return { charge, refund: current.rows[0] ?? refund };
+  }
+  refund = leased.rows[0];
+  const totalMinor = Number(charge.amount_minor);
+  const alreadyRefunded = await totalRefundedMinor(pool, charge.id);
+  const remainingMinor = Math.max(1, totalMinor - alreadyRefunded);
+  let outcome = null;
+  try {
+    const ids = Array.isArray(refund.provider_refund_ids)
+      ? refund.provider_refund_ids : [];
+    if (ids.length && typeof provider.fetchRefundStatus === "function") {
+      await waitRefundProviderSlot();
+      const outcomes = [];
+      for (const id of ids)
+        outcomes.push(await provider.fetchRefundStatus(id, remainingMinor));
+      const merged = classifyProviderRefunds(
+        outcomes.flatMap((o) => o.providerRefundDetails?.length
+          ? o.providerRefundDetails.map((d) => ({
+              id: d.id, status: d.status, amount: d.amount_minor }))
+          : (o.providerRefundIds ?? []).map((id) => ({
+              id, status: o.providerStatus?.split(",")[0] ?? o.status,
+              amount: o.refundedMinor }))),
+        remainingMinor);
+      // rfd_ em andamento/refunded/parcial: reconcilia sem re-POST.
+      // Todos terminais falhos: cai p/ o POST do restante abaixo.
+      if (merged.status !== "failed") outcome = merged;
+      else if (merged.refundedMinor > 0) outcome = null; // POST só o restante
+    } else if (Number(refund.attempts) > 1 &&
+        typeof provider.fetchChargeRefundState === "function") {
+      await waitRefundProviderSlot();
+      const state = await provider.fetchChargeRefundState(
+        charge.provider_charge_id, remainingMinor);
+      if (state?.outcome) outcome = state.outcome;
+      // outcome null = nada criado/provado: re-POST mesma chave.
+    }
+    if (!outcome) {
+      await waitRefundProviderSlot();
+      outcome = await provider.refundCharge({
+        charge, reason: refund.reason,
+        idempotencyKey: refund.provider_idempotency_key ?? `refund:${refund.id}`,
+        amountMinor: remainingMinor,
+      });
+    }
+  } catch (error) {
+    outcome = ambiguousOutcome(error);
+    log?.warn({ code: outcome.providerErrorCode, httpStatus: outcome.providerHttpStatus,
+      refundId: refund.id }, "Refund provider call ambiguous; keeping processing");
+  }
+  noteRefundProviderOutcome(outcome);
   return finalizeRefund(pool, product, refund.id, outcome, log);
 }
 
-/** Reconcilia processing pela consulta do reembolso (GET /refunds/:id). */
+/** Reconcilia processing pela consulta (polling), sem forçar POST fora de hora. */
 async function reconcileRefund(pool, product, charge, refund, log) {
   if (!refund || refund.status !== "processing") return { charge, refund };
   if (charge.status === "refunded")
     return finalizeRefund(pool, product, refund.id,
-      { status: "refunded", providerRefundIds: refund.provider_refund_ids ?? [] }, log);
-  const provider = getChargeProvider();
-  const ids = Array.isArray(refund.provider_refund_ids) ? refund.provider_refund_ids : [];
-  if (provider.code !== charge.provider_code || !ids.length ||
-      typeof provider.fetchRefundStatus !== "function")
-    return { charge, refund };
-  try {
-    const remainingMinor = Math.max(1,
-      Number(charge.amount_minor) - await refundedSoFar(pool, charge.id, refund.id));
-    const outcomes = [];
-    for (const id of ids)
-      outcomes.push(await provider.fetchRefundStatus(id, remainingMinor));
-    const outcome = outcomes.length === 1 ? outcomes[0]
-      : classifyProviderRefunds(
-          outcomes.flatMap((o, i) => (o.providerRefundIds?.length
-            ? o.providerRefundIds : [ids[i]]).map((id) => ({
-              id, status: o.providerStatus?.split(",")[0] ?? o.status,
-              amount: o.refundedMinor,
-            }))),
-          remainingMinor);
-    if (outcome.status !== "processing" || outcome.providerStatus)
-      return finalizeRefund(pool, product, refund.id, outcome, log);
-  } catch { /* consulta falhou: segue processing, webhook reconcilia */ }
-  return { charge, refund };
+      { status: "refunded", providerRefundIds: refund.provider_refund_ids ?? [],
+        refundedMinor: Number(charge.amount_minor) }, log);
+  // executeRefund reconcilia antes de re-POST e respeita lease/horário.
+  return executeRefund(pool, product, charge, refund, log).catch(() => ({ charge, refund }));
+}
+
+/**
+ * Worker de retry do estorno: lote pequeno com SKIP LOCKED, lease
+ * por linha, concorrência 2 e o gate do provedor (token bucket +
+ * circuit breaker 429 em executeRefund). Pega processing vencido
+ * (inclusive sem rfd_, preso) e failed com retry agendado (reativa
+ * a mesma linha e retém a divisão de novo antes de executar).
+ * Fila manual (manual_queue_at) não é executada sozinha.
+ */
+export function startRefundRetryWorker(pool, log, opts = {}) {
+  const intervalMs = opts.intervalMs ?? 10_000;
+  const batchSize = Math.min(Math.max(opts.batchSize ?? 5, 1), 20);
+  const concurrency = Math.min(Math.max(opts.concurrency ?? 2, 1), 5);
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    const leaseOwner = randomUUID();
+    try {
+      const client = await pool.connect();
+      let claimed = [];
+      try {
+        await client.query("begin");
+        const picked = await client.query(
+          `select r.id, r.charge_id, r.status, r.product_id, r.environment
+             from public.zp_charge_refunds r
+            where r.manual_queue_at is null
+              and (r.lease_expires_at is null or r.lease_expires_at <= now())
+              and ((r.status = 'processing'
+                    and coalesce(r.next_attempt_at, r.created_at) <= now())
+                   or (r.status = 'failed' and r.next_attempt_at is not null
+                       and r.next_attempt_at <= now()))
+            order by coalesce(r.next_attempt_at, r.created_at)
+            limit $1
+            for update skip locked`, [batchSize]);
+        for (const row of picked.rows) {
+          if (row.status === "failed") {
+            const liveOther = await client.query(
+              `select 1 from public.zp_charge_refunds
+                where charge_id = $1 and id <> $2 and status = 'processing'
+                limit 1`, [row.charge_id, row.id]);
+            if (liveOther.rowCount) {
+              // Outra linha viva assumiu a obrigação: esta para.
+              await client.query(
+                `update public.zp_charge_refunds
+                    set next_attempt_at = null, updated_at = now()
+                  where id = $1`, [row.id]);
+              continue;
+            }
+            const chargeRow = await client.query(
+              `select ${CHARGE_COLUMNS} from public.zp_charges
+                where id = $1 for update`, [row.charge_id]);
+            if (!chargeRow.rowCount || chargeRow.rows[0].status !== "paid")
+              continue;
+            await holdSplitForRefund(client, chargeRow.rows[0]);
+            await client.query(
+              `update public.zp_charge_refunds
+                  set status = 'processing', completed_at = null,
+                      lease_owner = $2,
+                      lease_expires_at = now() + interval '2 minutes',
+                      updated_at = now()
+                where id = $1`, [row.id, leaseOwner]);
+          } else {
+            const chargeRow = await client.query(
+              `select ${CHARGE_COLUMNS} from public.zp_charges
+                where id = $1 for update`, [row.charge_id]);
+            if (chargeRow.rowCount && chargeRow.rows[0].status === "paid")
+              await holdSplitForRefund(client, chargeRow.rows[0]);
+            await client.query(
+              `update public.zp_charge_refunds
+                  set lease_owner = $2,
+                      lease_expires_at = now() + interval '2 minutes',
+                      updated_at = now()
+                where id = $1`, [row.id, leaseOwner]);
+          }
+          claimed.push(row);
+        }
+        await client.query("commit");
+      } catch (error) {
+        await client.query("rollback").catch(() => {});
+        throw error;
+      } finally {
+        client.release();
+      }
+      const queue = [...claimed];
+      const runOne = async () => {
+        while (queue.length) {
+          const row = queue.shift();
+          try {
+            const found = await pool.query(
+              `select ${REFUND_COLUMNS} from public.zp_charge_refunds where id = $1`,
+              [row.id]);
+            if (!found.rowCount) continue;
+            const refund = found.rows[0];
+            const productRow = await pool.query(
+              "select id, code from public.zp_products where id = $1",
+              [refund.product_id]);
+            const product = { id: refund.product_id,
+              code: productRow.rows[0]?.code ?? null,
+              environment: refund.environment };
+            const charge = await findCharge(pool, product, refund.charge_id);
+            if (!charge) continue;
+            await executeRefund(pool, product, charge, refund, log, { leaseOwner });
+          } catch (error) {
+            log?.warn({ refundId: row.id, code: error.code ?? "unknown" },
+              "Refund retry failed; lease expiry will reschedule");
+            await pool.query(
+              `update public.zp_charge_refunds
+                  set lease_owner = null, lease_expires_at = null,
+                      next_attempt_at = now() + interval '1 minute',
+                      last_error_code = $2, updated_at = now()
+                where id = $1 and status = 'processing' and manual_queue_at is null`,
+              [row.id, String(error.code ?? "refund_retry_error").slice(0, 100)])
+              .catch(() => {});
+          }
+        }
+      };
+      await Promise.all(Array.from(
+        { length: Math.min(concurrency, claimed.length) }, runOne));
+    } catch (error) {
+      log?.error({ err: error }, "Refund retry worker failed");
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(tick, intervalMs);
+  timer.unref?.();
+  void tick();
+  return () => clearInterval(timer);
 }
 
 /**
@@ -624,7 +1062,9 @@ export async function recordProviderRefund(pool, product, charge, outcome, log) 
     outcome = { ...outcome, status: "processing", code: "refund_partial_processing",
       message: "Parte do valor foi devolvida pelo provedor; o restante do estorno segue em andamento e o saldo continua retido." };
   let refund = await latestRefund(pool, charge.id);
-  if (!refund || (refund.status === "failed" && outcome.status !== "failed")) {
+  const reopen = !refund || (refund.status === "failed" &&
+    refund.next_attempt_at == null && outcome.status !== "failed");
+  if (reopen) {
     if (charge.status !== "paid" && outcome.status !== "refunded")
       return { charge, refund };
     const providerRefundId = outcome.providerRefundIds?.[0] ?? null;
@@ -636,23 +1076,29 @@ export async function recordProviderRefund(pool, product, charge, outcome, log) 
         [charge.id]);
       charge = locked.rows[0];
       refund = await latestRefund(client, charge.id);
-      if (!refund || (refund.status === "failed" && outcome.status !== "failed")) {
+      if (!refund || (refund.status === "failed" &&
+          refund.next_attempt_at == null && outcome.status !== "failed")) {
+        const refundId = randomUUID();
         const inserted = await client.query(
           `insert into public.zp_charge_refunds
-             (charge_id, product_id, environment, idempotency_key, request_hash,
+             (id, charge_id, product_id, environment, idempotency_key, request_hash,
               amount_minor, currency, reason, status, provider_code,
-              provider_refund_ids, provider_status)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,'processing',$9,$10::jsonb,$11)
+              provider_refund_ids, provider_refund_details, provider_status,
+              provider_idempotency_key, next_attempt_at, retry_deadline_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'processing',$10,$11::jsonb,$12::jsonb,$13,$14,
+                   now(), now() + ($15 || ' milliseconds')::interval)
            on conflict do nothing
            returning ${REFUND_COLUMNS}`,
-          [charge.id, product.id, charge.environment,
+          [refundId, charge.id, product.id, charge.environment,
            providerRefundId ? `provider-refund:${providerRefundId}` : `provider-refund:${charge.id}`,
            refundRequestHash({ chargeId: charge.id, amountMinor, reason: "provider" }),
            amountMinor, charge.currency,
            "Estorno iniciado no provedor de pagamento",
            charge.provider_code,
            JSON.stringify(outcome.providerRefundIds ?? []),
-           outcome.providerStatus ?? null]);
+           JSON.stringify(outcome.providerRefundDetails ?? []),
+           outcome.providerStatus ?? null, `refund:${refundId}`,
+           String(REFUND_RETRY_WINDOW_MS)]);
         refund = inserted.rows[0] ?? await latestRefund(client, charge.id);
         if (inserted.rowCount && charge.status === "paid")
           await holdSplitForRefund(client, charge);
@@ -666,8 +1112,6 @@ export async function recordProviderRefund(pool, product, charge, outcome, log) 
     }
   }
   if (!refund) return { charge, refund: null };
-  if (refund.status === "failed" && outcome.status === "failed")
-    return { charge, refund };
   return finalizeRefund(pool, product, refund.id, outcome, log);
 }
 
@@ -932,10 +1376,24 @@ export async function registerChargeRoutes(app, pool) {
         charge = found;
       }
       const provider = getChargeProvider();
-      if (charge.status === "paid" && provider.code !== charge.provider_code)
-        throw new ChargeError(
-          "Estorno indisponível no momento. Tente novamente mais tarde.",
-          503, "charge_provider_not_ready");
+      if (charge.status === "paid") {
+        const existing = await latestRefund(pool, charge.id);
+        const byKey = input.idempotencyKey ? await pool.query(
+          `select 1 from public.zp_charge_refunds
+            where product_id = $1 and environment = $2 and idempotency_key = $3`,
+          [product.id, product.environment, input.idempotencyKey]) : null;
+        const obligationOpen = (existing &&
+          (existing.status === "processing" ||
+           (existing.status === "failed" && existing.next_attempt_at != null))) ||
+          Boolean(byKey?.rowCount);
+        if (!obligationOpen) {
+          if (provider.code !== charge.provider_code)
+            throw new ChargeError(
+              "Estorno indisponível no momento. Tente novamente mais tarde.",
+              503, "charge_provider_not_ready");
+          provider.assertUsable(product);
+        }
+      }
       const claimed = await claimRefund(pool, product, charge.id, input);
       const done = claimed.refund.status === "processing"
         ? await executeRefund(pool, product, claimed.charge, claimed.refund, request.log)
