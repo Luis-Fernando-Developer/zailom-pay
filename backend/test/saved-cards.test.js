@@ -31,10 +31,13 @@ test("tokenizer-config: comp_ + base sem /v1; sem company, erro PT", () => {
     Z2PAY_COMPANY_ID: "comp_abc123", Z2PAY_ENVIRONMENT: "sandbox",
     Z2PAY_API_BASE_URL: "https://api.sandbox.z2pay.com/v1",
   };
-  assert.deepEqual(tokenizerConfig("sandbox", env), {
-    company_id: "comp_abc123", environment: "sandbox",
-    api_base_url: "https://api.sandbox.z2pay.com",
-  });
+  const cfg = tokenizerConfig("sandbox", env);
+  assert.equal(cfg.company_id, "comp_abc123");
+  assert.equal(cfg.api_base_url, "https://api.sandbox.z2pay.com");
+  // Aviso de validação p/ a tela mostrar antes de salvar.
+  assert.equal(cfg.card_validation.amount_minor, 123);
+  assert.match(cfg.card_validation.message, /R\$ 1,23/);
+  assert.match(cfg.card_validation.message, /estornada automaticamente/);
   assert.throws(() => tokenizerConfig("sandbox", { ...env, Z2PAY_COMPANY_ID: "" }),
     (e) => e.code === "tokenizer_not_configured" && e.status === 503 && /Z2PAY_COMPANY_ID/.test(e.message));
   assert.throws(() => tokenizerConfig("production", env),
@@ -160,7 +163,7 @@ function fakeHarness() {
     post: (path, fn) => handlers.set(`POST ${path}`, fn),
     delete: (path, fn) => handlers.set(`DELETE ${path}`, fn),
   };
-  const state = { mapping: null, cards: new Map(), calls: [] };
+  const state = { mapping: null, cards: new Map(), calls: [], providerCards: [], txnStatus: "paid", refundStatus: "refunded" };
   const pool = {
     async query(sql, params = []) {
       if (sql.includes("zp_product_api_keys")) {
@@ -207,14 +210,22 @@ function fakeHarness() {
       return { data: { data: [] } };
     if (args.method === "POST" && args.path === "/customers")
       return { data: { id: "cust_abc123456789" } };
-    if (args.method === "POST" && args.path.endsWith("/cards"))
-      return { data: z2Card };
+    if (args.method === "POST" && args.path === "/transactions") {
+      if (!state.providerCards.some((c) => c.id === z2Card.id))
+        state.providerCards.push(z2Card);
+      return { data: { id: "txn_validation1", status: state.txnStatus,
+        payments: [{ id: "pay_v1", status: state.txnStatus, cardId: z2Card.id, card: z2Card }] } };
+    }
+    if (args.method === "POST" && args.path.endsWith("/refund"))
+      return { data: { refunds: [{ id: "rfd_1", status: state.refundStatus }] } };
     if (args.method === "GET" && args.path.includes("/cards?"))
-      return { data: { data: [z2Card], pagination: { totalPages: 1 } } };
+      return { data: { data: state.providerCards, pagination: { totalPages: 1 } } };
     if (args.method === "GET" && args.path.endsWith(`/cards/${z2Card.id}`))
       return { data: z2Card };
-    if (args.method === "DELETE" && args.path.endsWith(`/cards/${z2Card.id}`))
+    if (args.method === "DELETE" && args.path.endsWith(`/cards/${z2Card.id}`)) {
+      state.providerCards = state.providerCards.filter((c) => c.id !== z2Card.id);
       return { data: { ...z2Card, status: "disabled" } };
+    }
     const error = new Error("not found"); error.status = 404; throw error;
   };
   const env = {
@@ -257,11 +268,22 @@ test("rotas: config, add/list/delete mascarados e dono validado", async () => {
   });
   assert.equal(added.status, 201);
   assert.equal(added.payload.cards[0].last4, "1111");
+  assert.equal(added.payload.validation.amount_minor, 123);
+  assert.equal(added.payload.validation.refunded, true);
   assert.ok(!JSON.stringify(added.payload).includes("411111"));
   assert.ok(!JSON.stringify(added.payload).includes("tok_"));
-  const postCard = h.state.calls.find((c) => c.method === "POST" && c.path.endsWith("/cards"));
-  assert.deepEqual(postCard.body, { token: "tok_aaaaaaaa1111" });
-  assert.ok(!postCard.idempotencyKey.includes("tok_"));
+  // Validação real: transação R$1,23 crédito customerId+token, sem
+  // split, + estorno automático. Nada de salvar sem gateway.
+  const txn = h.state.calls.find((c) => c.method === "POST" && c.path === "/transactions");
+  assert.equal(txn.body.customerId, "cust_abc123456789");
+  assert.equal(txn.body.payments[0].paymentMethod, "credit_card");
+  assert.equal(txn.body.payments[0].amount, 123);
+  assert.deepEqual(txn.body.payments[0].creditCard, { token: "tok_aaaaaaaa1111" });
+  assert.ok(!("split" in txn.body.payments[0]));
+  assert.ok(!txn.idempotencyKey.includes("tok_"));
+  const refund = h.state.calls.find((c) => c.path.endsWith("/refund"));
+  assert.match(refund.body.reason, /validação de cartão/);
+  assert.ok(!h.state.calls.some((c) => c.method === "POST" && c.path.endsWith("/cards")));
 
   const listed = await h.call("GET /v1/customers/:externalId/cards",
     { params: { externalId: "cliente-1" } });
@@ -291,4 +313,51 @@ test("hash do documento no mapping, nunca o documento cru", async () => {
   });
   assert.equal(h.state.mapping.payer_document_hash,
     createHash("sha256").update("52998224725").digest("hex"));
+});
+
+
+test("validação recusada: erro específico, crd_ novo desativado, nada salvo", async () => {
+  const h = fakeHarness();
+  h.state.txnStatus = "refused";
+  await registerPaymentMethodRoutes(h.app, h.pool, { request: h.request, env: h.env });
+  const added = await h.call("POST /v1/customers/:externalId/cards", {
+    params: { externalId: "cliente-1" },
+    body: { token: "tok_aaaaaaaa1111", payer },
+  });
+  assert.equal(added.status, 422);
+  assert.equal(added.payload.error.code, "card_validation_refused");
+  assert.match(added.payload.error.message, /não foi salvo/);
+  assert.match(added.payload.error.message, /Nada foi cobrado/);
+  assert.ok(h.state.calls.some((c) => c.method === "DELETE" && c.path.endsWith(`/cards/${z2Card.id}`)));
+  assert.equal(h.state.providerCards.length, 0);
+  assert.equal(h.state.cards.size, 0); // cache local também não salva
+  assert.ok(!h.state.calls.some((c) => c.path.endsWith("/refund")));
+});
+
+test("validação recusada de cartão já salvo: pré-existente não é apagado", async () => {
+  const h = fakeHarness();
+  h.state.txnStatus = "refused";
+  h.state.providerCards = [z2Card];
+  await registerPaymentMethodRoutes(h.app, h.pool, { request: h.request, env: h.env });
+  const added = await h.call("POST /v1/customers/:externalId/cards", {
+    params: { externalId: "cliente-1" },
+    body: { token: "tok_aaaaaaaa1111", payer },
+  });
+  assert.equal(added.status, 422);
+  assert.ok(!h.state.calls.some((c) => c.method === "DELETE"));
+  assert.equal(h.state.providerCards.length, 1);
+});
+
+test("estorno não confirmado: erro específico e cartão válido gravado", async () => {
+  const h = fakeHarness();
+  h.state.refundStatus = "failed";
+  await registerPaymentMethodRoutes(h.app, h.pool, { request: h.request, env: h.env });
+  const added = await h.call("POST /v1/customers/:externalId/cards", {
+    params: { externalId: "cliente-1" },
+    body: { token: "tok_aaaaaaaa1111", payer },
+  });
+  assert.equal(added.status, 502);
+  assert.equal(added.payload.error.code, "card_validation_refund_failed");
+  assert.match(added.payload.error.message, /Não cadastre o cartão de novo/);
+  assert.equal(h.state.cards.size, 1);
 });

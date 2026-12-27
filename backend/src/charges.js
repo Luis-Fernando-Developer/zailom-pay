@@ -16,8 +16,10 @@ import {
 import { getChargeProvider } from "./providers/charge-provider.js";
 import { syncRecipientFromProvider } from "./recipients-balance.js";
 import {
-  ensurePaymentCustomer, recordSavedCard, validateSavedCardOwnership,
+  discardUnvalidatedCard, ensurePaymentCustomer, listSavedCardIds,
+  recordSavedCard, validateSavedCardOwnership,
 } from "./payment-methods.js";
+import { z2payRequest } from "./providers/z2pay.js";
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha = (v) => createHash("sha256").update(v).digest("hex");
@@ -290,6 +292,7 @@ export async function registerChargeRoutes(app, pool) {
       // gastar o tok_ de uso único. Token sem save não manda
       // customerId (única forma de não salvar na Z2PAY).
       let paymentCustomer = null;
+      let priorCardIds = null;
       if (input.card && provider.code === "z2pay") {
         if (input.card.card_id) {
           const owned = await validateSavedCardOwnership(
@@ -298,6 +301,11 @@ export async function registerChargeRoutes(app, pool) {
         } else if (input.card.save) {
           paymentCustomer = await ensurePaymentCustomer(
             pool, product, input.card.external_customer_id, input.payer);
+          // A Z2PAY materializa o crd_ antes da autorização: guardar
+          // os que já existiam p/ desativar só o novo se recusar.
+          priorCardIds = await listSavedCardIds(
+            (args) => z2payRequest(args), paymentCustomer.provider_customer_id)
+            .catch(() => null);
         }
       }
       const chargeId = randomUUID();
@@ -306,8 +314,18 @@ export async function registerChargeRoutes(app, pool) {
         chargeId, input, checkoutToken, apiPublicUrl: apiPublicUrl(), recipients,
         paymentCustomer,
       });
-      // crd_ materializado (save) ou usado (card_id): cache mascarado
-      // do dono, mesmo se a autorização for recusada depois.
+      // Save recusado não salva: crd_ novo de cobrança recusada/falha
+      // é desativado e não vira cartão salvo (pré-existente fica).
+      if (created.savedCard && input.card?.save &&
+          ["refused", "failed", "canceled", "cancelled"].includes(created.providerStatus)) {
+        if (priorCardIds && paymentCustomer)
+          await discardUnvalidatedCard(
+            (args) => z2payRequest(args), paymentCustomer.provider_customer_id,
+            created.savedCard.id, priorCardIds).catch(() => false);
+        created.savedCard = null;
+      }
+      // crd_ materializado (save aprovado) ou usado (card_id): cache
+      // mascarado do dono.
       if (created.savedCard && paymentCustomer)
         await recordSavedCard(pool, product, paymentCustomer, created.savedCard)
           .catch(() => {});

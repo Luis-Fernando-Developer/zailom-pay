@@ -6,11 +6,21 @@
 // O externalId é o cliente no Booking; o cust_/crd_ da Z2PAY fica no
 // mapping (migration 020), escopado por produto+ambiente. Respostas
 // sempre mascaradas; tok_ de uso único nunca é gravado nem logado.
+//
+// Salvar valida de verdade: POST /customers/:id/cards da Z2PAY NÃO
+// passa pelo gateway (cartão inválido salvaria igual) e não há
+// pré-autorização/captura documentada. Então salvar = transação de
+// crédito de R$ 1,23 com customerId+token (materializa o crd_) +
+// estorno automático imediato, como a Z2PAY valida cartão novo em
+// assinatura. Recusado: o crd_ nasce antes da autorização, então ele
+// é desativado na hora e nada fica salvo. Só crédito: a Z2PAY não
+// documenta débito tokenizado/salvo (paymentMethod só credit_card).
 import { createHash } from "node:crypto";
 import { authenticateProductApiKey } from "./integrations.js";
 import { ChargeError } from "./charges-core.js";
 import {
-  buildCustomerPayload, maskSavedCard, tokenizerConfig,
+  buildCustomerPayload, CARD_VALIDATION_AMOUNT_MINOR, cardValidationNotice,
+  maskSavedCard, tokenizerConfig,
   validateAddCardInput, validateCardId, validateExternalCustomerId,
   validatePayerForCustomer,
 } from "./saved-cards-core.js";
@@ -236,6 +246,146 @@ async function listProviderCards(request, providerCustomerId) {
   return cards;
 }
 
+/** IDs dos cartões já salvos do cliente (p/ não apagar pré-existente). */
+export async function listSavedCardIds(request, providerCustomerId) {
+  const cards = await listProviderCards(request, providerCustomerId);
+  return new Set(cards.map((c) => c.id));
+}
+
+/**
+ * Desativa um crd_ recém-materializado que NÃO foi validado (recusa).
+ * Cartão que já existia antes não é tocado. Best-effort com retorno:
+ * false = não conseguiu desativar (quem chama avisa, não finge).
+ */
+export async function discardUnvalidatedCard(request, providerCustomerId, cardId, priorIds) {
+  if (!cardId || priorIds?.has(cardId)) return true;
+  try {
+    await request({
+      method: "DELETE",
+      path: `/customers/${encodeURIComponent(providerCustomerId)}/cards/${encodeURIComponent(cardId)}`,
+      idempotencyKey: `card-validation-discard:${cardId}`,
+    });
+    return true;
+  } catch (error) {
+    return error?.status === 404;
+  }
+}
+
+const validationRefused = () => new ChargeError(
+  "O cartão foi recusado na validação de R$ 1,23 e não foi salvo. " +
+  "Nada foi cobrado. Confira os dados, o limite e tente outro cartão de crédito.",
+  422, "card_validation_refused");
+
+/**
+ * Valida e salva: transação R$ 1,23 (customerId+token) -> aprovado =
+ * estorno automático + cartão salvo; recusado = desativa o crd_ novo
+ * e erro específico, sem salvar. Sem split: o valor cai no titular e
+ * volta integral no estorno (taxa do provedor, se houver, é da conta).
+ */
+async function validateAndSaveCard(request, mapping, externalId, token) {
+  let priorIds;
+  try {
+    priorIds = await listSavedCardIds(request, mapping.provider_customer_id);
+  } catch {
+    // Sem saber o que já existia, não gastar o tok_ nem arriscar
+    // apagar cartão antigo numa recusa.
+    throw new ChargeError(
+      "Não foi possível validar o cartão agora. Nada foi cobrado nem salvo; tente novamente em instantes.",
+      502, "card_validation_unavailable");
+  }
+  const key = sha(`${externalId}:${token}`).slice(0, 48);
+  let txn;
+  try {
+    const created = await request({
+      method: "POST", path: "/transactions",
+      body: {
+        referenceCode: `card-validation-${key.slice(0, 32)}`,
+        customerId: mapping.provider_customer_id,
+        additionalInfo: { purpose: "card_validation", product: "booking" },
+        items: [{
+          description: "Validação de cartão (estornada automaticamente)",
+          quantity: 1, amount: CARD_VALIDATION_AMOUNT_MINOR,
+        }],
+        payments: [{
+          paymentMethod: "credit_card",
+          amount: CARD_VALIDATION_AMOUNT_MINOR,
+          installments: 1,
+          creditCard: { token },
+        }],
+      },
+      idempotencyKey: `card-validation:${key}`,
+    });
+    txn = created.data?.data ?? created.data;
+  } catch (error) {
+    if (error?.status === 400) throw validationRefused();
+    throw new ChargeError(
+      "Não foi possível validar o cartão agora. Nada foi salvo; se aparecer R$ 1,23 na fatura, ele será estornado. Tente novamente em instantes.",
+      502, "card_validation_unavailable");
+  }
+  const payment = Array.isArray(txn?.payments) ? txn.payments[0] ?? {} : {};
+  let masked = maskSavedCard(payment.card ?? (payment.cardId ? { id: payment.cardId } : null));
+  const status = String(txn?.status ?? payment.status ?? "").toLowerCase();
+
+  if (status !== "paid") {
+    // Recusado/falho/inconclusivo: crd_ novo não fica salvo.
+    const discarded = await discardUnvalidatedCard(
+      request, mapping.provider_customer_id, masked?.id, priorIds);
+    if (["refused", "failed", "canceled", "cancelled"].includes(status))
+      throw validationRefused();
+    throw new ChargeError(
+      discarded
+        ? "A validação do cartão ficou inconclusiva e ele não foi salvo. Se aparecer R$ 1,23 na fatura, ele será estornado automaticamente."
+        : "A validação do cartão ficou inconclusiva. Confira sua carteira de cartões antes de tentar de novo; se aparecer R$ 1,23 na fatura, ele será estornado automaticamente.",
+      502, "card_validation_inconclusive");
+  }
+
+  // Aprovado: estorno automático imediato (auto-approve é o padrão da
+  // conta; sem ele o estorno fica pendente e isso vai na resposta).
+  let refunded = false, refundPending = false;
+  try {
+    const refund = await request({
+      method: "POST",
+      path: `/transactions/${encodeURIComponent(txn.id)}/refund`,
+      body: { reason: "Estorno automático da validação de cartão" },
+      idempotencyKey: `card-validation-refund:${key}`,
+    });
+    const refunds = refund.data?.refunds ?? refund.data?.data?.refunds ?? [];
+    const statuses = refunds.map((r) => String(r?.status ?? "").toLowerCase()).filter(Boolean);
+    refunded = statuses.length > 0 && statuses.every((st) => st === "refunded");
+    refundPending = !refunded && statuses.some((st) => ["pending", "processing", "approved"].includes(st));
+    if (!refunded && !refundPending) throw new Error("refund_failed");
+  } catch {
+    // Cartão é válido e fica salvo, mas o dinheiro não voltou ainda:
+    // erro específico em vez de fingir sucesso (não repetir o cadastro).
+    const error = new ChargeError(
+      "O cartão foi validado e salvo, mas o estorno dos R$ 1,23 não foi confirmado agora. " +
+      "Não cadastre o cartão de novo; se o valor não voltar, fale com o suporte.",
+      502, "card_validation_refund_failed");
+    error.validatedCard = masked;
+    throw error;
+  }
+  if (masked && !masked.last4) {
+    try {
+      const found = await request({
+        method: "GET",
+        path: `/customers/${encodeURIComponent(mapping.provider_customer_id)}/cards/${encodeURIComponent(masked.id)}`,
+      });
+      masked = maskSavedCard(found.data?.data ?? found.data) ?? masked;
+    } catch { /* id já permite listar depois */ }
+  }
+  if (!masked) throw notReady();
+  return {
+    masked,
+    validation: {
+      ...cardValidationNotice(),
+      refunded, refund_pending: refundPending,
+      message: refunded
+        ? "Cartão validado com cobrança temporária de R$ 1,23, já estornada automaticamente."
+        : "Cartão validado com cobrança temporária de R$ 1,23; o estorno automático está em processamento.",
+    },
+  };
+}
+
 export async function registerPaymentMethodRoutes(app, pool, deps = {}) {
   const request = deps.request ?? ((args) => z2payRequest(args));
   const env = deps.env ?? process.env;
@@ -259,21 +409,20 @@ export async function registerPaymentMethodRoutes(app, pool, deps = {}) {
       const externalId = validateExternalCustomerId(req.params.externalId);
       const { token, payer } = validateAddCardInput(req.body ?? {});
       const mapping = await ensurePaymentCustomer(pool, product, externalId, payer, { request });
-      let masked;
+      let result;
       try {
-        const created = await request({
-          method: "POST",
-          path: `/customers/${encodeURIComponent(mapping.provider_customer_id)}/cards`,
-          body: { token },
-          // Retry com o mesmo tok_ não consome de novo (idempotência Z2PAY);
-          // a chave é hash, nunca o token.
-          idempotencyKey: `card:${sha(`${externalId}:${token}`).slice(0, 48)}`,
-        });
-        masked = maskSavedCard(created.data?.data ?? created.data);
-      } catch (error) { throw providerError(error); }
-      if (!masked) throw notReady();
-      await recordSavedCard(pool, product, mapping, masked);
-      return reply.code(201).send({ card: masked, cards: [masked] });
+        result = await validateAndSaveCard(request, mapping, externalId, token);
+      } catch (error) {
+        // Validado mas estorno não confirmado: grava o cartão (ele é
+        // válido) e devolve o erro específico, sem cobrança surpresa.
+        if (error?.code === "card_validation_refund_failed" && error.validatedCard)
+          await recordSavedCard(pool, product, mapping, error.validatedCard).catch(() => {});
+        throw error;
+      }
+      await recordSavedCard(pool, product, mapping, result.masked);
+      return reply.code(201).send({
+        card: result.masked, cards: [result.masked], validation: result.validation,
+      });
     } catch (error) { return sendError(reply, error); }
   });
 

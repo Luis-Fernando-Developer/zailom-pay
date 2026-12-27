@@ -11,6 +11,27 @@ export const EXTERNAL_CUSTOMER_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
 export const CARD_TOKEN_RE = /^tok_[A-Za-z0-9_-]{8,}$/;
 export const SAVED_CARD_RE = /^crd_[A-Za-z0-9_-]{8,}$/;
 
+/**
+ * Validação real ao salvar: a Z2PAY não tem pré-autorização/captura nem
+ * valida no POST /customers/:id/cards (salva sem passar pelo gateway).
+ * O caminho documentado é o mesmo da troca de cartão de assinatura:
+ * cobrança pequena aprovada pelo emissor + estorno imediato. R$ 1,23 é
+ * o valor que a própria Z2PAY usa nessa validação.
+ */
+export const CARD_VALIDATION_AMOUNT_MINOR = 123;
+export const CARD_VALIDATION_NOTICE =
+  "Para validar o cartão, faremos uma cobrança temporária de R$ 1,23, " +
+  "estornada automaticamente em seguida. Se o cartão for recusado, " +
+  "ele não será salvo e nada será cobrado.";
+export function cardValidationNotice() {
+  return {
+    amount_minor: CARD_VALIDATION_AMOUNT_MINOR,
+    currency: "BRL",
+    refunded_automatically: true,
+    message: CARD_VALIDATION_NOTICE,
+  };
+}
+
 export function validateExternalCustomerId(value) {
   const id = clean(value, 160);
   if (!id || !EXTERNAL_CUSTOMER_RE.test(id))
@@ -124,5 +145,7 @@ export function tokenizerConfig(productEnvironment, env = {}) {
     company_id: companyId,
     environment,
     api_base_url: base.origin,
+    // Aviso p/ a tela mostrar ANTES de salvar (sem cobrança surpresa).
+    card_validation: cardValidationNotice(),
   };
 }

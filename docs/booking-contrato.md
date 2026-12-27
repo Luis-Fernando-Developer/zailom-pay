@@ -130,9 +130,22 @@ Token nunca é gravado nem logado; respostas sempre mascaradas
   `Z2PAY_COMPANY_ID` no Pay: `503 tokenizer_not_configured` com
   mensagem em português.
 - `POST /v1/customers/{externalId}/cards` (`payments:write`)
-  `{token, payer {name,email,phone,cpf_cnpj}}` → `201 {card, cards}`.
-  Cria/reaproveita o cliente Z2PAY (`cust_`, documento/e-mail únicos)
-  e salva via `POST /customers/{cust}/cards {token}`, sem cobrar.
+  `{token, payer {name,email,phone,cpf_cnpj}}` → `201 {card, cards,
+  validation}`. **Valida de verdade antes de salvar**: a Z2PAY não
+  tem pré-autorização/captura e o `POST /customers/{cust}/cards` dela
+  salva sem passar pelo gateway, então o Pay cobra **R$ 1,23** de
+  crédito (`customerId`+token, sem split) e **estorna
+  automaticamente** na sequência — mesmo valor/mecanismo que a Z2PAY
+  usa p/ validar cartão novo em assinatura. Aprovado →
+  `validation {amount_minor:123, refunded, refund_pending, message}`;
+  recusado → `422 card_validation_refused`, o `crd_` recém-criado é
+  desativado e **nada fica salvo nem é cobrado**. Estorno não
+  confirmado → `502 card_validation_refund_failed` (cartão válido
+  salvo, mensagem manda não recadastrar). A tela deve avisar antes:
+  `tokenizer-config` traz `card_validation {amount_minor, message}`.
+  Só **crédito**: débito tokenizado/salvo não é documentado na Z2PAY
+  (`paymentMethod` só `credit_card`; `DEBIT_CARD` recusa
+  `422 method_not_supported_by_provider`).
 - `GET /v1/customers/{externalId}/cards` (`payments:read`) →
   `{cards:[...]}` (`[]` se o cliente ainda não tem cadastro).
 - `DELETE /v1/customers/{externalId}/cards/{cardId}` (`payments:write`)
@@ -144,7 +157,9 @@ Token nunca é gravado nem logado; respostas sempre mascaradas
   transação e a Z2PAY materializa o `crd_`; token sem `save` cobra
   uma vez e não salva; `card_id` cobra o salvo
   (`payments[].creditCard.id`) após validar o dono. Resposta da
-  cobrança traz `saved_card` mascarado (ou `null`). Cartão decide na
+  cobrança traz `saved_card` mascarado (ou `null`); `save:true` com
+  cobrança recusada desativa o `crd_` novo e devolve
+  `saved_card: null` (cartão inválido não fica salvo). Cartão decide na
   hora: aprovado/recusado já transiciona a cobrança (divisão+webhook).
   Retry da mesma cobrança com `tok_` novo é replay idempotente.
 - Mapping cliente/cartão: migration `020_payment_customers_saved_cards`

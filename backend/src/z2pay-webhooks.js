@@ -23,6 +23,12 @@ function verifySignature(rawBody, signature, secret) {
 
 export async function processZ2PayEvent(pool, event, log) {
   const action = mapZ2PayWebhookEvent(event);
+  // Transação de validação de cartão (R$ 1,23 + estorno) não é
+  // cobrança do Booking: processada/ignorada, sem retry eterno.
+  if (action.kind === "charge" &&
+      (event.data?.additionalInfo?.purpose === "card_validation" ||
+       String(event.data?.referenceCode ?? "").startsWith("card-validation-")))
+    return { processed: true, changed: false, reason: "validação de cartão" };
   if (action.kind === "charge") {
     const found = await pool.query(
       `select c.id, c.amount_minor::text, c.status, p.id as product_id, p.code as product_code

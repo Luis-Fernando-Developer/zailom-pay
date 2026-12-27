@@ -44,11 +44,17 @@ Limites conhecidos (documentados, sem inventar endpoint):
   destino final é a conta validada. Contrato pendente
   (`contract.signatureRequired`) trava o saque com `409`.
 - **Cartão salvo/token**: Tokenizer no navegador gera `tok_` de uso
-  único; `POST /customers/{cust}/cards {token}` salva o `crd_` sem
-  cobrar, transação com `customerId`+token salva sozinha, e cobrar o
+  único; transação com `customerId`+token salva sozinha, e cobrar o
   salvo é `payments[].creditCard.id` (contrato em
   `docs/booking-contrato.md`). Exige `Z2PAY_COMPANY_ID=comp_...` no
-  Pay. Checkout hospedado da Z2PAY usa split
+  Pay. **Salvar sem cobrar não valida** (`POST /customers/{cust}/cards`
+  não passa pelo gateway; sem pré-autorização/captura documentada),
+  então o Pay valida com cobrança de crédito de R$ 1,23 + estorno
+  automático e desativa o `crd_` se recusar. Débito tokenizado/salvo
+  não é documentado — só `credit_card`. Homologar no sandbox: cartão
+  aprovado (`...0000`) salva + estorno `refunded`; cartão de recusa
+  (`...1002`) responde `card_validation_refused` e não aparece na
+  listagem. Checkout hospedado da Z2PAY usa split
   percentual (soma 100), que perde centavos da divisão fixa — não
   foi usado.
 - **Taxa da Z2PAY** é descontada das fatias com `processingFee`
