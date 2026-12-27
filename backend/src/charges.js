@@ -397,8 +397,12 @@ export async function registerChargeRoutes(app, pool) {
           `insert into public.zp_charge_status_events (charge_id, to_status, source)
            values ($1,'pending','api')`, [chargeId]);
         await client.query("commit");
-        // Cartão decide na hora: paid/refused já transiciona (divisão +
-        // webhook), sem esperar polling. PIX/boleto seguem pending.
+        // Desfecho já decidido na criação transiciona na hora (divisão
+        // + webhook), sem esperar polling: cartão paid/refused e, no
+        // sandbox Z2PAY com liquidação Pix/boleto "instant" (padrão),
+        // Pix/boleto já nasce paid sem QR/payload. Pix/boleto em
+        // waiting_payment (produção, ou sandbox manual/auto) segue
+        // pending até webhook/polling confirmar.
         const immediate = {
           paid: "paid", refused: "failed", failed: "failed",
           canceled: "cancelled", cancelled: "cancelled",

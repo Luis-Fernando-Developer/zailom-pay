@@ -5,7 +5,7 @@ import { validateChargeInput } from "../src/charges-core.js";
 import {
   assertRecipientApproved, assertReserveAllowed, assertWithdrawalAllowed,
   buildSplitConfig, buildTransactionPayload, computeRecipientBalance,
-  mapRecipientStatus, mapZ2PayWebhookEvent, normalizeRecipientPixKey, salaryExecutionDecision,
+  mapRecipientStatus, mapTransactionResponse, mapZ2PayWebhookEvent, normalizeRecipientPixKey, salaryExecutionDecision,
   z2payEnvironmentDecision,
 } from "../src/z2pay-core.js";
 import { getChargeProvider } from "../src/providers/charge-provider.js";
@@ -293,4 +293,20 @@ test("cadastro: tipo da chave PIX deriva do documento e exige mesmo titular", ()
   assert.deepEqual(normalizeRecipientPixKey({
     document: "12345678909", pixKey: "Titular@Exemplo.com", pixKeyType: "email",
   }), { pixKey: "titular@exemplo.com", pixKeyType: "email" });
+});
+
+test("sandbox Z2PAY instant: Pix nasce paid sem QR/payload (não é mock)", () => {
+  // Liquidação instant (padrão do sandbox Z2PAY): POST /transactions
+  // já devolve paid e pixUrl/pixCopyPaste nulos. O mapeamento só
+  // repassa; quem decide é o provedor. Em manual/auto/produção vem
+  // waiting_payment com QR (teste do provider acima).
+  const mapped = mapTransactionResponse({
+    id: "txn_1", status: "paid", amount: 6000,
+    payments: [{ id: "pay_1", paymentMethod: "pix", status: "paid",
+                 pixUrl: null, pixCopyPaste: null }],
+  });
+  assert.equal(mapped.providerStatus, "paid");
+  assert.equal(mapped.providerPaymentId, "pay_1");
+  assert.equal(mapped.pixQrCode, null);
+  assert.equal(mapped.pixPayload, null);
 });

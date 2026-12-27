@@ -134,14 +134,23 @@ Escopos da chave de produto do Booking: `payments:write`,
    (`GET /recipients/owner` na Z2PAY) e contrato assinado se
    `contract_signature_required` vier `true` (link em
    `GET /recipients/:id` → `contract.signUrl`).
-7. Criar cobrança PIX pelo Booking (ou `POST /v1/charges`) com
+7. Antes da cobrança PIX, no dashboard Z2PAY de sandbox
+   (Sandbox → Configurações) pôr a liquidação de PIX em `manual`
+   (ou `auto` com atraso). O padrão é `instant`: a transação já
+   nasce `paid` na criação, sem QR/`pix_payload` para pagar — é
+   comportamento do sandbox Z2PAY, não do provider simulado do Pay
+   (esse devolve `waiting_payment` + payload fictício marcado) nem
+   erro de mapeamento. Valor com centavos `27` também força
+   `waiting_payment`; `07` paga após delay e `17` expira.
+   Criar cobrança PIX pelo Booking (ou `POST /v1/charges`) com
    `company_account_id`/`autonomous_account_id` = `participantId`
    (ou `rec_...`) de cada recebedor e a divisão fechando o total.
-   Esperado: `201` com `pix_payload` real de sandbox; repetir com a
-   mesma `Idempotency-Key` devolve a mesma cobrança.
+   Esperado: `201` `pending` com `pix_payload` de sandbox; repetir
+   com a mesma `Idempotency-Key` devolve a mesma cobrança.
    - Teste negativo: recebedor ainda `pending` → `422
      recipient_kyc_not_approved`, nenhuma cobrança criada.
-8. Pagar o PIX de sandbox. Esperado: webhook `transaction.paid` →
+8. No dashboard de sandbox, "Simular Pagamento" na transação
+   aguardando. Esperado: webhook `transaction.paid` →
    cobrança `paid`, fatias da divisão `paid`, webhook
    `charge.paid` entregue ao Booking.
 9. Conferir saldo: `GET /api/v1/recipients/:participantId/balance`
