@@ -20,6 +20,7 @@ import { authenticateProductApiKey } from "./integrations.js";
 import { ChargeError } from "./charges-core.js";
 import {
   buildCustomerPayload, CARD_VALIDATION_AMOUNT_MINOR, cardValidationNotice,
+  DEBIT_NOT_SUPPORTED_MESSAGE,
   maskSavedCard, tokenizerConfig,
   validateAddCardInput, validateCardId, validateExternalCustomerId,
   validatePayerForCustomer,
@@ -170,22 +171,25 @@ export async function recordSavedCard(pool, product, mapping, masked) {
     `insert into public.zp_saved_cards
        (payment_customer_id, product_id, environment, external_customer_id,
         provider_customer_id, provider_card_id, brand, last4, holder_name,
-        exp_month, exp_year, status)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        exp_month, exp_year, status, card_type)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
      on conflict (product_id, environment, provider_card_id)
        do update set brand=excluded.brand, last4=excluded.last4,
          holder_name=excluded.holder_name, exp_month=excluded.exp_month,
-         exp_year=excluded.exp_year, status=excluded.status, updated_at=now()`,
+         exp_year=excluded.exp_year, status=excluded.status,
+         card_type=excluded.card_type, updated_at=now()`,
     [mapping.id, product.id, product.environment, mapping.external_customer_id,
      mapping.provider_customer_id, masked.id, masked.brand, masked.last4,
      masked.holder_name, masked.exp_month, masked.exp_year,
-     masked.status === "disabled" ? "disabled" : "active"]);
+     masked.status === "disabled" ? "disabled" : "active",
+     masked.card_type === "debit" ? "debit" : "credit"]);
   return masked;
 }
 
 function cachedCard(row) {
   return {
-    id: row.provider_card_id, brand: row.brand, last4: row.last4,
+    id: row.provider_card_id, card_type: row.card_type === "debit" ? "debit" : "credit",
+    brand: row.brand, last4: row.last4,
     holder_name: row.holder_name, exp_month: row.exp_month,
     exp_year: row.exp_year, status: row.status,
   };
@@ -216,6 +220,8 @@ export async function validateSavedCardOwnership(pool, product, externalCustomer
       throw cardNotFound();
     masked = maskSavedCard(card) ?? masked;
     if (!masked || masked.status === "disabled") throw cardNotFound();
+    if (masked.card_type === "debit")
+      throw new ChargeError(DEBIT_NOT_SUPPORTED_MESSAGE, 422, "debit_card_not_supported");
     await recordSavedCard(pool, product, mapping, masked);
   } catch (error) {
     if (error instanceof ChargeError) throw error;
@@ -408,6 +414,8 @@ export async function registerPaymentMethodRoutes(app, pool, deps = {}) {
       assertZ2PayUsable(product, env);
       const externalId = validateExternalCustomerId(req.params.externalId);
       const { token, payer } = validateAddCardInput(req.body ?? {});
+      // card_type já validado: débito recusa aqui, antes de gastar o
+      // token; o que salva é sempre crédito (persistido/devolvido).
       const mapping = await ensurePaymentCustomer(pool, product, externalId, payer, { request });
       let result;
       try {

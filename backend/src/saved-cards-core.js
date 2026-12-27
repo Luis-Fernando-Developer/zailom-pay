@@ -20,14 +20,32 @@ export const SAVED_CARD_RE = /^crd_[A-Za-z0-9_-]{8,}$/;
  */
 export const CARD_VALIDATION_AMOUNT_MINOR = 123;
 export const CARD_VALIDATION_NOTICE =
-  "Para validar o cartão, faremos uma cobrança temporária de R$ 1,23, " +
-  "estornada automaticamente em seguida. Se o cartão for recusado, " +
-  "ele não será salvo e nada será cobrado.";
+  "Só cartão de crédito pode ser salvo para pagar online. Cartão de " +
+  "débito não é aceito no pagamento online: débito só no local, na " +
+  "maquininha da empresa (ou use PIX, boleto ou crédito, se a empresa " +
+  "aceitar). Para validar o cartão de crédito, faremos uma cobrança " +
+  "temporária de R$ 1,23, estornada automaticamente em seguida. Se o " +
+  "cartão for recusado, ele não será salvo e nada será cobrado.";
+export const DEBIT_NOT_SUPPORTED_MESSAGE =
+  "Cartão de débito não pode ser salvo nem usado no pagamento online. " +
+  "Débito só no local, na maquininha da empresa. Online, use cartão " +
+  "de crédito ou outro método aceito pela empresa (PIX ou boleto). " +
+  "Nada foi cobrado nem salvo.";
+/** Tipo declarado do cartão: ausente = crédito (contrato antigo). */
+export function normalizeDeclaredCardType(value) {
+  const v = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!v || v === "credit" || v === "credit_card") return "credit";
+  if (v === "debit" || v === "debit_card")
+    throw new ChargeError(DEBIT_NOT_SUPPORTED_MESSAGE, 422, "debit_card_not_supported");
+  throw new ChargeError("Tipo de cartão inválido. Só cartão de crédito pode ser salvo.", 400, "invalid_card_type");
+}
 export function cardValidationNotice() {
   return {
     amount_minor: CARD_VALIDATION_AMOUNT_MINOR,
     currency: "BRL",
     refunded_automatically: true,
+    card_type: "credit",
+    debit_supported: false,
     message: CARD_VALIDATION_NOTICE,
   };
 }
@@ -76,7 +94,8 @@ export function validateAddCardInput(body) {
     throw new ChargeError(
       "Token do cartão inválido. Gere um novo e tente de novo.",
       400, "invalid_card_token");
-  return { token, payer: validatePayerForCustomer(b.payer) };
+  return { token, card_type: normalizeDeclaredCardType(b.card_type),
+    payer: validatePayerForCustomer(b.payer) };
 }
 
 /** Cliente Z2PAY (POST /customers): documento/e-mail únicos na conta. */
@@ -104,8 +123,12 @@ export function maskSavedCard(card) {
   const last4Raw = String(c.lastDigits ?? c.last4 ?? "").replace(/\D/g, "");
   const month = Number.parseInt(c.expirationMonth ?? c.exp_month, 10);
   const year = Number.parseInt(c.expirationYear ?? c.exp_year, 10);
+  const declared = String(c.card_type ?? c.cardType ?? c.type ?? "").trim().toLowerCase();
   return {
     id,
+    // Só crédito é salvo/cobrado online; débito só aparece se o
+    // provedor disser que é débito (aí ele não é usável online).
+    card_type: declared === "debit" || declared === "debit_card" ? "debit" : "credit",
     brand: clean(c.brand, 40)?.toLowerCase() ?? null,
     last4: last4Raw.length === 4 ? last4Raw : null,
     holder_name: clean(c.holderName ?? c.holder_name, 200),

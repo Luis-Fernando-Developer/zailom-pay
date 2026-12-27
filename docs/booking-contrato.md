@@ -144,15 +144,22 @@ Token nunca é gravado nem logado; respostas sempre mascaradas
   salvo, mensagem manda não recadastrar). A tela deve avisar antes:
   `tokenizer-config` traz `card_validation {amount_minor, message}`.
   Só **crédito**: débito tokenizado/salvo não é documentado na Z2PAY
-  (`paymentMethod` só `credit_card`; `DEBIT_CARD` recusa
-  `422 method_not_supported_by_provider`).
+  (`paymentMethod` só `credit_card`). `card_type:"debit"` no corpo,
+  `method:"DEBIT_CARD"` na cobrança ou cartão salvo de débito recusam
+  `422 debit_card_not_supported` com a explicação de que débito só no
+  local, na maquininha da empresa (online: crédito/PIX/boleto).
+  `card_type:"credit"` é persistido em `zp_saved_cards` (migration
+  021; linhas antigas são crédito por construção) e devolvido em todo
+  cartão mascarado. `card_validation` traz `card_type:"credit"` e
+  `debit_supported:false`; a tela mostra `card_validation.message`
+  antes de salvar e `validation.message` como resultado.
 - `GET /v1/customers/{externalId}/cards` (`payments:read`) →
   `{cards:[...]}` (`[]` se o cliente ainda não tem cadastro).
 - `DELETE /v1/customers/{externalId}/cards/{cardId}` (`payments:write`)
   → `{deleted:true, card}` desativado; repetir é idempotente; cartão
   de outro cliente é `404 saved_card_not_found`.
 - Cobrança: `POST /v1/charges` com `method:"CREDIT_CARD"` e
-  `card {token, card_id, save, external_customer_id}` (token xor
+  `card {token, card_id, save, card_type:"credit", external_customer_id}` (token xor
   card_id). `save:true` + token manda `customerId` + token na
   transação e a Z2PAY materializa o `crd_`; token sem `save` cobra
   uma vez e não salva; `card_id` cobra o salvo
@@ -207,7 +214,8 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
   produção só com `Z2PAY_ENVIRONMENT=production` + provider `z2pay` +
   `https://api.z2pay.com/v1`. Mistura de ambientes é recusada.
   Cartão de crédito vai pelo Tokenizer/cartão salvo (abaixo); débito
-  recusa (`422 method_not_supported_by_provider`).
+  online recusa (`422 debit_card_not_supported`) — débito só no
+  local, na maquininha da empresa.
 
 A divisão é congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →

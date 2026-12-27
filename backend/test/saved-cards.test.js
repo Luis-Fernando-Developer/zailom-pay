@@ -38,6 +38,9 @@ test("tokenizer-config: comp_ + base sem /v1; sem company, erro PT", () => {
   assert.equal(cfg.card_validation.amount_minor, 123);
   assert.match(cfg.card_validation.message, /R\$ 1,23/);
   assert.match(cfg.card_validation.message, /estornada automaticamente/);
+  assert.match(cfg.card_validation.message, /débito só no local, na maquininha/);
+  assert.equal(cfg.card_validation.card_type, "credit");
+  assert.equal(cfg.card_validation.debit_supported, false);
   assert.throws(() => tokenizerConfig("sandbox", { ...env, Z2PAY_COMPANY_ID: "" }),
     (e) => e.code === "tokenizer_not_configured" && e.status === 503 && /Z2PAY_COMPANY_ID/.test(e.message));
   assert.throws(() => tokenizerConfig("production", env),
@@ -47,7 +50,7 @@ test("tokenizer-config: comp_ + base sem /v1; sem company, erro PT", () => {
 test("máscara descarta firstDigits e nunca expõe PAN/CVV/token", () => {
   const masked = maskSavedCard(z2Card);
   assert.deepEqual(masked, {
-    id: "crd_abc123456789", brand: "visa", last4: "1111",
+    id: "crd_abc123456789", card_type: "credit", brand: "visa", last4: "1111",
     holder_name: "CLIENTE", exp_month: 12, exp_year: 2030, status: "active",
   });
   assert.ok(!JSON.stringify(masked).includes("411111"));
@@ -57,6 +60,10 @@ test("máscara descarta firstDigits e nunca expõe PAN/CVV/token", () => {
 test("add card valida tok_/pagador e recusa PAN/CVV", () => {
   const ok = validateAddCardInput({ token: "tok_abc123456789", payer });
   assert.equal(ok.payer.cpf_cnpj, "52998224725");
+  assert.equal(ok.card_type, "credit"); // ausente = crédito (contrato antigo)
+  assert.equal(validateAddCardInput({ token: "tok_abc123456789", card_type: "credit", payer }).card_type, "credit");
+  assert.throws(() => validateAddCardInput({ token: "tok_abc123456789", card_type: "debit", payer }),
+    (e) => e.code === "debit_card_not_supported" && e.status === 422 && /maquininha/.test(e.message));
   assert.throws(() => validateAddCardInput({ token: "4111111111111111", payer }),
     (e) => e.code === "invalid_card_token");
   assert.throws(() => validateAddCardInput({ token: "tok_abc123456789", cvv: "123", payer }),
@@ -75,6 +82,12 @@ test("charge card: token xor card_id, save/card_id exigem dono, hash sem token",
   assert.throws(() => validateChargeInput(chargeBody(
     { token: "tok_aaaaaaaa1111", card_id: "crd_abc123456789", external_customer_id: "c1" })),
     (e) => e.code === "invalid_card");
+  assert.throws(() => validateChargeInput({ ...chargeBody(null), method: "DEBIT_CARD" }),
+    (e) => e.code === "debit_card_not_supported" && /maquininha/.test(e.message));
+  assert.throws(() => validateChargeInput(chargeBody(
+    { token: "tok_aaaaaaaa1111", save: true, card_type: "debit", external_customer_id: "c1" })),
+    (e) => e.code === "debit_card_not_supported");
+  assert.equal(a.card.card_type, "credit");
   assert.throws(() => validateChargeInput(chargeBody({ card_id: "crd_abc123456789" })),
     (e) => e.code === "external_customer_required");
   assert.throws(() => validateChargeInput(chargeBody(
@@ -192,7 +205,7 @@ function fakeHarness() {
         state.cards.set(params[5], {
           provider_card_id: params[5], brand: params[6], last4: params[7],
           holder_name: params[8], exp_month: params[9], exp_year: params[10],
-          status: params[11], external_customer_id: params[3],
+          status: params[11], card_type: params[12], external_customer_id: params[3],
         });
         return { rowCount: 1, rows: [] };
       }
@@ -268,6 +281,8 @@ test("rotas: config, add/list/delete mascarados e dono validado", async () => {
   });
   assert.equal(added.status, 201);
   assert.equal(added.payload.cards[0].last4, "1111");
+  assert.equal(added.payload.card.card_type, "credit");
+  assert.equal(h.state.cards.get(z2Card.id).card_type, "credit"); // persistido
   assert.equal(added.payload.validation.amount_minor, 123);
   assert.equal(added.payload.validation.refunded, true);
   assert.ok(!JSON.stringify(added.payload).includes("411111"));
@@ -288,6 +303,7 @@ test("rotas: config, add/list/delete mascarados e dono validado", async () => {
   const listed = await h.call("GET /v1/customers/:externalId/cards",
     { params: { externalId: "cliente-1" } });
   assert.equal(listed.payload.cards.length, 1);
+  assert.equal(listed.payload.cards[0].card_type, "credit");
 
   // Cartão de outro cliente: 404, sem revelar o dono.
   const other = await h.call("DELETE /v1/customers/:externalId/cards/:cardId",

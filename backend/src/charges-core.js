@@ -68,6 +68,12 @@ export function validateChargeInput(body) {
   const method = typeof b.method === "string" ? b.method.toUpperCase() : "";
   if (!CHARGE_METHODS.has(method))
     throw new ChargeError("Forma de pagamento não suportada.", 400, "unsupported_method");
+  if (method === "DEBIT_CARD")
+    throw new ChargeError(
+      "Cartão de débito não é aceito no pagamento online. Débito só no " +
+      "local, na maquininha da empresa. Online, use cartão de crédito " +
+      "ou outro método aceito pela empresa (PIX ou boleto). Nada foi cobrado.",
+      422, "debit_card_not_supported");
 
   const payerIn = b.payer && typeof b.payer === "object" ? b.payer : {};
   const payer = {
@@ -146,6 +152,14 @@ export function validateChargeInput(body) {
       throw new ChargeError(
         "Envie apenas o token ou o cartão salvo, nunca os dados do cartão.",
         400, "invalid_card");
+    if (method === "DEBIT_CARD" ||
+        ["debit", "debit_card"].includes(String(cardIn.card_type ?? "").trim().toLowerCase()))
+      throw new ChargeError(
+        "Cartão de débito não pode ser salvo nem usado no pagamento online. " +
+        "Débito só no local, na maquininha da empresa. Online, use cartão " +
+        "de crédito ou outro método aceito pela empresa (PIX ou boleto). " +
+        "Nada foi cobrado nem salvo.",
+        422, "debit_card_not_supported");
     if (method !== "CREDIT_CARD")
       throw new ChargeError(
         "Cartão salvo/token só pode ser usado em cobrança de cartão de crédito.",
@@ -170,7 +184,7 @@ export function validateChargeInput(body) {
         400, "external_customer_required");
     if (save && !token)
       throw new ChargeError("Só um cartão novo (token) pode ser salvo na cobrança.", 400, "invalid_card");
-    card = { token, card_id: cardId, save, external_customer_id: externalCustomerId };
+    card = { token, card_id: cardId, save, card_type: "credit", external_customer_id: externalCustomerId };
   }
 
   return {
