@@ -42,9 +42,15 @@ com mensagem clara para o cliente final.
   `{charge_id|payment_id|provider_charge_id|external_reference,
   reason?, amount?}` no corpo. Enviar `Idempotency-Key` estável do
   cancelamento (header ou `idempotency_key`): repetir com a mesma
-  chave devolve a mesma tentativa sem duplicar no provedor; mesma
-  chave com dados diferentes → `409 idempotency_conflict`; sem chave,
-  o Pay deriva uma estável da cobrança. `amount`, se enviado, precisa
+  chave devolve a mesma tentativa sem duplicar no provedor (inclusive
+  o `failed` gravado); mesma chave com dados diferentes →
+  `409 idempotency_conflict`; sem chave, o Pay deriva uma estável da
+  cobrança. **Retry após `failed` pede chave nova** — o Booking deriva
+  `booking-refund:{booking}:{pagamento}:{tentativa}` da contagem
+  persistida; havendo estorno vivo (`processing`) ou cobrança já
+  `refunded`, a chave nova devolve o existente sem duplicar (já
+  estornada = HTTP 200 `refunded`, sem `already_refunded`).
+  `amount` em **reais**; se enviado, precisa
   ser o total pago (parcial → `422 refund_amount_not_supported`).
   Resposta = cobrança + `refund {id, charge_id, status, amount,
   provider_refund_ids, failure_code, message (português), attempts,
