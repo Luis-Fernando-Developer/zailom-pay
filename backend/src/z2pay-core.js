@@ -18,7 +18,10 @@
 //   confirmada); não há saque para chave PIX avulsa na documentação.
 //   Saldo sacável: GET /wallets/owner/:ownerId/balance.
 // - Estorno: POST /transactions/:id/refund {reason} (obrigatório),
-//   Idempotency-Key suportado.
+//   Idempotency-Key suportado; resposta {refunds, processResults};
+//   reembolso (rfd_) tem ciclo próprio (pending/approved/processing/
+//   refunded/refused/failed/awaiting_bank_details/...) com eventos
+//   refund.* e consulta GET /refunds/:id.
 import { ChargeError } from "./charges-core.js";
 import { maskSavedCard } from "./saved-cards-core.js";
 
@@ -315,6 +318,35 @@ export function mapTransactionResponse(data) {
 export function mapZ2PayWebhookEvent(event) {
   const type = typeof event?.type === "string" ? event.type : "";
   const data = event?.data && typeof event.data === "object" ? event.data : {};
+  // Ciclo próprio do reembolso: refund.* finaliza/retem o registro
+  // de estorno sem fingir — failed/refused libera o saldo retido,
+  // refunded só estorna a cobrança se cobrir o valor integral.
+  const refundStatus = {
+    "refund.created": "processing",
+    "refund.approved": "processing",
+    "refund.processing": "processing",
+    "refund.awaiting_bank_details": "processing",
+    "refund.bank_details_received": "processing",
+    "refund.invalid_bank_details": "processing",
+    "refund.ted_processing": "processing",
+    "refund.refunded": "refunded",
+    "refund.failed": "failed",
+    "refund.refused": "failed",
+  }[type];
+  if (refundStatus) {
+    const providerChargeId = data.transactionId;
+    if (typeof providerChargeId !== "string" || !providerChargeId.startsWith("txn_"))
+      return { kind: "ignore", reason: "sem transactionId" };
+    return {
+      kind: "refund",
+      providerChargeId,
+      refundStatus,
+      providerRefundId: typeof data.id === "string" && data.id.startsWith("rfd_")
+        ? data.id : null,
+      providerStatus: typeof data.status === "string" ? data.status : type,
+      amountMinor: Number.isInteger(data.amount) ? data.amount : null,
+    };
+  }
   const chargeStatus = {
     "transaction.paid": "paid",
     "transaction.refunded": "refunded",
@@ -325,7 +357,6 @@ export function mapZ2PayWebhookEvent(event) {
     "payment.paid": "paid",
     "payment.refunded": "refunded",
     "payment.chargeback": "charged_back",
-    "refund.refunded": "refunded",
     "chargeback.lost": "charged_back",
   }[type];
   if (chargeStatus) {
@@ -400,7 +431,8 @@ export function mapZ2PayWebhookEvent(event) {
  * reverte a divisão (sai do crédito) e pode deixar o saldo negativo.
  */
 export function computeRecipientBalance({
-  paidSplitMinor = 0, pendingSplitMinor = 0, withdrawals = [], reserves = [],
+  paidSplitMinor = 0, pendingSplitMinor = 0, refundPendingSplitMinor = 0,
+  withdrawals = [], reserves = [],
 }) {
   const live = new Set(["requested", "approved", "processing", "paid"]);
   const withdrawnMinor = withdrawals
@@ -418,6 +450,9 @@ export function computeRecipientBalance({
   return {
     paidSplitMinor: paidMinor,
     pendingSplitMinor: Number(pendingSplitMinor),
+    // Retido por estorno em processamento: fora do disponível (não
+    // entra em paidSplitMinor) e visível para a carteira explicar.
+    refundPendingSplitMinor: Number(refundPendingSplitMinor),
     withdrawnMinor,
     reservedMinor,
     consumedReserveMinor,

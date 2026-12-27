@@ -34,9 +34,36 @@ com mensagem clara para o cliente final.
 - `GET /v1/charges/{id}` — mesma forma (polling do checkout).
   Status: `pending`, `paid`, `refunded`, `charged_back`, `cancelled`,
   `expired`, `failed`.
-- `POST /v1/charges/{id}/refund` — estorno: devolve pelo provedor,
-  reverte todas as linhas da divisão e avisa o Booking
-  (`charge.refunded`). Repetir é idempotente.
+- **Estorno integral do cancelamento pago online** (Pix/cartão/boleto,
+  migração `022_charge_refunds`):
+  `POST /v1/charges/{id}/refund` (escopo `payments:write`), onde
+  `{id}` é o uuid da cobrança no Pay, o `txn_...`/`pay_...` da Z2PAY
+  ou a `external_reference`; ou `POST /v1/refunds` com
+  `{charge_id|payment_id|provider_charge_id|external_reference,
+  reason?, amount?}` no corpo. Enviar `Idempotency-Key` estável do
+  cancelamento (header ou `idempotency_key`): repetir com a mesma
+  chave devolve a mesma tentativa sem duplicar no provedor; mesma
+  chave com dados diferentes → `409 idempotency_conflict`; sem chave,
+  o Pay deriva uma estável da cobrança. `amount`, se enviado, precisa
+  ser o total pago (parcial → `422 refund_amount_not_supported`).
+  Resposta = cobrança + `refund {id, charge_id, status, amount,
+  provider_refund_ids, failure_code, message (português), attempts,
+  requested_at, completed_at}` + `refund_status`/`refund_pending`/
+  `message`. Status real: `refunded` (HTTP 200, só com prova do
+  provedor), `processing` (HTTP 202) ou `failed` (HTTP 422, com
+  `error {code, message}` e o `refund` no corpo — nada foi devolvido;
+  tentar de novo pede chave nova). Consulta:
+  `GET /v1/charges/{id}/refund` ou `GET /v1/refunds/{refund_id|rfd_...}`
+  (escopo `payments:read`, HTTP 200, reconcilia com o provedor) e
+  `GET /v1/charges/{id}` também traz `refund`/`refund_status`.
+  Saldo: desde o pedido as fatias ficam `refund_pending` (retidas,
+  não sacáveis; saldo devolve `refund_pending_split`); confirmado o
+  estorno, revertem todas (`reversed`) — quem já sacou fica com saldo
+  negativo, compensado por créditos futuros e com saque/reserva
+  novos bloqueados; falha definitiva sem devolução parcial libera as
+  fatias de volta a `paid`. Confirmado, o Booking recebe o webhook
+  `charge.refunded`. Cobrança não paga → `409 invalid_transition`
+  com a situação em português.
 - `GET /api/v1/admin/charges` — visão do painel (sessão admin): cobrança,
   divisão por beneficiário e status de cada repasse.
 - Recebedores (chave de produto, escopos `recipients:write/read`):
@@ -219,7 +246,8 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
 
 A divisão é congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
-reversed`). Migrações `015_booking_charges` e
+refund_pending → reversed`, ou de volta a `paid` se o estorno falhar).
+Migrações `015_booking_charges`, `022_charge_refunds` e
 `016_z2pay_recipients_balance_withdrawals` e
 `017_recipient_reserves_salary`, aplicadas no start.
 
@@ -262,8 +290,11 @@ No Booking (secrets das Edge Functions):
    divisão `paid`.
 6. Repetir a criação com a mesma `Idempotency-Key`: mesma cobrança, sem
    duplicar. Tirar a chave PIX da empresa: checkout bloqueia com aviso.
-7. Estornar: `POST /v1/charges/{id}/refund` → divisão `reversed`,
-   webhook `charge.refunded`, Booking marca estornado.
+7. Estornar: `POST /v1/charges/{id}/refund` com `Idempotency-Key` do
+   cancelamento → `refund.status=refunded`, divisão `reversed`,
+   webhook `charge.refunded`, Booking marca estornado. Repetir com a
+   mesma chave devolve o mesmo estorno; em `processing`, consultar
+   `GET /v1/charges/{id}/refund` até fechar; em `failed`, nova chave.
 
 Testes puros: `cd backend && npm test` (divisão, idempotência, HMAC,
 bloqueio sem chave PIX, reversão do estorno, travas do sandbox).

@@ -161,9 +161,10 @@ test("webhook mapping: transação, recebedor e saque", () => {
   assert.equal(mapZ2PayWebhookEvent({
     type: "transaction.refunded", data: { id: "txn_1" },
   }).toStatus, "refunded");
-  assert.equal(mapZ2PayWebhookEvent({
-    type: "refund.refunded", data: { id: "rfd_1", transactionId: "txn_1" },
-  }).providerChargeId, "txn_1");
+  assert.deepEqual(mapZ2PayWebhookEvent({
+    type: "refund.refunded", data: { id: "rfd_1", transactionId: "txn_1", amount: 10000, status: "refunded" },
+  }), { kind: "refund", providerChargeId: "txn_1", refundStatus: "refunded",
+        providerRefundId: "rfd_1", providerStatus: "refunded", amountMinor: 10000 });
   assert.deepEqual(mapZ2PayWebhookEvent({
     type: "recipient.approved", data: { id: "rec_1", status: "active" },
   }), { kind: "recipient", externalRecipientId: "rec_1", providerStatus: "active", kycStatus: "approved", kycProof: true });
@@ -217,8 +218,14 @@ test("provider z2pay: owner + transação com split; estorno idempotente", async
   assert.equal(txnCall.idempotencyKey, "booking-123e4567-e89b-12d3-a456-426614174000");
   assert.equal(txnCall.body.payments[0].split.reduce((s, i) => s + i.value, 0), 10000);
   assert.ok(txnCall.body.payments[0].split.some((i) => i.recipientId === "rec_owner"));
-  const refund = await provider.refundCharge({ charge: { id: "chg-1", provider_charge_id: "txn_1" } });
-  assert.deepEqual(refund, { refunded: true, simulated: false });
+  const refund = await provider.refundCharge({
+    charge: { id: "chg-1", provider_charge_id: "txn_1", amount_minor: "10000" },
+    idempotencyKey: "refund:chg-1",
+  });
+  assert.equal(refund.status, "refunded");
+  assert.equal(refund.refunded, true);
+  assert.deepEqual(refund.providerRefundIds, ["rfd_1"]);
+  assert.equal(refund.refundedMinor, 10000);
   const refundCall = calls.find((c) => c.path.endsWith("/refund"));
   assert.equal(refundCall.idempotencyKey, "refund:chg-1");
   assert.ok(refundCall.body.reason.length > 0);

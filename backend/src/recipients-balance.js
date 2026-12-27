@@ -147,7 +147,8 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
 async function internalBalance(client, participantId, environment) {
   const splits = await client.query(
     `select coalesce(sum(amount_minor) filter (where status = 'paid'), 0)::text as paid,
-            coalesce(sum(amount_minor) filter (where status = 'pending'), 0)::text as pending
+            coalesce(sum(amount_minor) filter (where status = 'pending'), 0)::text as pending,
+            coalesce(sum(amount_minor) filter (where status = 'refund_pending'), 0)::text as refund_pending
        from public.zp_charge_split_entries e
        join public.zp_charges c on c.id = e.charge_id
       where e.participant_id = $1 and c.environment = $2`,
@@ -165,6 +166,7 @@ async function internalBalance(client, participantId, environment) {
   return computeRecipientBalance({
     paidSplitMinor: Number(splits.rows[0].paid),
     pendingSplitMinor: Number(splits.rows[0].pending),
+    refundPendingSplitMinor: Number(splits.rows[0].refund_pending),
     withdrawals: withdrawals.rows.map((w) => ({
       amountMinor: Number(w.amount_minor), status: w.status,
     })),
@@ -264,6 +266,9 @@ export async function registerRecipientBalanceRoutes(app, pool) {
         gross_available: fromMinor(balance.grossAvailableMinor),
         paid_split: fromMinor(balance.paidSplitMinor),
         pending_split: fromMinor(balance.pendingSplitMinor),
+        // Retido por estorno em processamento: não sacável até o
+        // provedor confirmar (reverte) ou recusar (volta ao saldo).
+        refund_pending_split: fromMinor(balance.refundPendingSplitMinor),
         withdrawn: fromMinor(balance.withdrawnMinor),
         provider_balance: null,
         provider_balance_error: null,

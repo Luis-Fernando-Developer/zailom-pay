@@ -2,8 +2,11 @@
 // Envelope {id: whd_..., type, data, occurredAt, companyId}; assinatura
 // X-Webhook-Signature = hex(HMAC-SHA256(secret, corpo cru)).
 // Inbox idempotente (zp_provider_events) + mapeamento para:
-// - transaction.*/payment.*/refund.refunded/chargeback.lost ->
-//   transição de zp_charges + fatias da divisão + webhook p/ Booking;
+// - transaction.*/payment.*/chargeback.lost -> transição de
+//   zp_charges + fatias da divisão + webhook p/ Booking;
+// - refund.* -> registro de estorno (zp_charge_refunds): processing
+//   retém a divisão, refunded integral reverte, failed/refused
+//   libera o retido sem fingir devolução;
 // - recipient.* -> KYC/contrato do recebedor (approved = active);
 // - withdrawal.* -> status do saque auditável.
 // Evento duplicado é reprocessado de forma idempotente (recupera
@@ -12,7 +15,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { mapZ2PayWebhookEvent, z2payProofEnvironment } from "./z2pay-core.js";
-import { transitionCharge } from "./charges.js";
+import { recordProviderRefund, transitionCharge } from "./charges.js";
 
 function verifySignature(rawBody, signature, secret) {
   if (typeof signature !== "string" || !/^[a-f0-9]{64}$/i.test(signature) || !secret) return false;
@@ -29,6 +32,34 @@ export async function processZ2PayEvent(pool, event, log) {
       (event.data?.additionalInfo?.purpose === "card_validation" ||
        String(event.data?.referenceCode ?? "").startsWith("card-validation-")))
     return { processed: true, changed: false, reason: "validação de cartão" };
+  if (action.kind === "refund") {
+    const found = await pool.query(
+      `select c.id, c.amount_minor::text, c.status, c.environment, c.currency,
+              c.provider_code, p.id as product_id, p.code as product_code
+         from public.zp_charges c
+         join public.zp_products p on p.id = c.product_id
+        where c.provider_code = 'z2pay' and c.provider_charge_id = $1`,
+      [action.providerChargeId]);
+    if (!found.rowCount) return { processed: false, reason: "cobrança não encontrada" };
+    const charge = found.rows[0];
+    const product = { id: charge.product_id, code: charge.product_code, environment: charge.environment };
+    const outcome = {
+      status: action.refundStatus,
+      providerRefundIds: action.providerRefundId ? [action.providerRefundId] : [],
+      providerStatus: action.providerStatus,
+      refundedMinor: action.refundStatus === "refunded" ? action.amountMinor : 0,
+      code: action.refundStatus === "failed" ? "refund_refused"
+        : action.providerStatus === "awaiting_bank_details"
+          ? "refund_awaiting_bank_details" : "refund_processing",
+      message: action.refundStatus === "failed"
+        ? "O estorno foi recusado pelo provedor de pagamento. Nada foi devolvido ao cliente e o saldo foi liberado de volta."
+        : action.providerStatus === "awaiting_bank_details"
+          ? "Estorno em andamento: aguardando os dados bancários do cliente para devolver o valor do boleto. O saldo segue retido."
+          : "Estorno em processamento no provedor. O saldo segue retido até a confirmação.",
+    };
+    const result = await recordProviderRefund(pool, product, charge, outcome, log);
+    return { processed: true, changed: Boolean(result.refund) };
+  }
   if (action.kind === "charge") {
     const found = await pool.query(
       `select c.id, c.amount_minor::text, c.status, p.id as product_id, p.code as product_code
@@ -41,6 +72,14 @@ export async function processZ2PayEvent(pool, event, log) {
     if (action.toStatus === "paid" && action.amountMinor != null &&
         action.amountMinor !== Number(charge.amount_minor))
       return { processed: false, reason: "valor divergente do evento" };
+    // payment.refunded parcial não reverte a divisão inteira: quem
+    // fecha o estorno integral é refund.refunded/transaction.refunded
+    // cobrindo o total (ou a resposta síncrona do pedido).
+    if (action.toStatus === "refunded" && action.amountMinor != null &&
+        action.amountMinor > 0 &&
+        action.amountMinor < Number(charge.amount_minor) &&
+        event.type === "payment.refunded")
+      return { processed: true, changed: false, reason: "estorno parcial do pagamento" };
     await pool.query(
       "update public.zp_charges set provider_status = $2, updated_at = now() where id = $1",
       [charge.id, event.type]);

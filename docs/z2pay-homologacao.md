@@ -24,7 +24,8 @@ recebedor). Valores sempre em centavos inteiros.
 | Atualizar chave PIX | `PATCH /recipients/:id` |
 | Criar cobrança com split | `POST /transactions` (`payments[].split` inline, `fixed` em centavos, um `liable`, `processingFee`, owner sempre) |
 | Consultar transação (polling) | `GET /transactions/:id` |
-| Estornar | `POST /transactions/:id/refund` `{reason}` |
+| Estornar | `POST /transactions/:id/refund` `{reason}` obrigatório + `Idempotency-Key`; resposta `{refunds, processResults}` (o `processResults` traz o estado atualizado) |
+| Consultar reembolso | `GET /refunds/:id` (reconcilia estorno em processamento) |
 | Saldo da carteira | `GET /wallets/owner/:ownerId/balance` (`withdrawableBalance`) |
 | Solicitar saque | `POST /withdrawals` `{recipientId, amount, currency:"BRL"}` |
 | Cancelar saque | `POST /withdrawals/:id/cancel` |
@@ -32,7 +33,9 @@ recebedor). Valores sempre em centavos inteiros.
 
 Eventos mapeados: `transaction.paid/refunded/chargeback/canceled/
 refused/failed`, `payment.paid/refunded/chargeback`,
-`refund.refunded`, `chargeback.lost`, `recipient.approved/refused/
+`refund.created/approved/processing/awaiting_bank_details/
+bank_details_received/invalid_bank_details/ted_processing/refunded/
+failed/refused`, `chargeback.lost`, `recipient.approved/refused/
 pendency_updated/updated/contract_requested/contract_signed`,
 `withdrawal.requested/paid/rejected/failed`.
 
@@ -65,6 +68,18 @@ Limites conhecidos (documentados, sem inventar endpoint):
   da maior fatia (ajuste registrado em
   `metadata.provider_split_adjustment_minor` da cobrança), porque o
   titular é obrigatório em toda opção com split.
+- **Estorno (cancelamento pago online)**: Pix/cartão com
+  `refund.auto_approve` (padrão) resolvem na própria requisição
+  (`refunded`/`failed`); boleto nasce `pending` e pode aguardar dados
+  bancários do comprador (`awaiting_bank_details`) — o Pay mantém o
+  estorno `processing` com a divisão retida (`refund_pending`, não
+  sacável) até `refund.refunded`/`transaction.refunded` ou a consulta
+  `GET /refunds/:id` provar o desfecho; `refund.failed/refused`
+  grava `failed` e libera o retido. Transação sem pagamento estornável
+  responde `409` (reconciliado pelo status da transação). Devolução
+  parcial não fecha o estorno integral: nova tentativa pede só o
+  restante. Confirmado, a divisão reverte mesmo se o recebedor já
+  sacou (saldo negativo compensado por créditos futuros).
 - **Liquidação**: saldo interno (divisões pagas − saques − reservas)
   pode estar à frente do `withdrawableBalance` da Z2PAY; o saque
   respeita os dois tetos.
