@@ -25,6 +25,11 @@ import {
   refundedMinorFromDetails, refundMessage, refundRequestHash,
   refundRetryDecision, validateRefundInput, REFUND_RETRY_WINDOW_MS,
 } from "./refunds-core.js";
+import {
+  planSplitReallocation, reallocateRequestHash, reallocateResponse,
+  validateReallocateInput,
+} from "./reallocate-core.js";
+import { isRecipientKycApproved } from "./z2pay-core.js";
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sha = (v) => createHash("sha256").update(v).digest("hex");
@@ -1130,6 +1135,247 @@ function refundResponse(charge, refund) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Realocação de split (migração 024): ajusta company/autonomous de
+// zp_charge_split_entries atomicamente, taxa intacta, soma = total.
+// Só pending/paid, KYC aprovado de quem recebe > 0, idempotente pela
+// chave (auditoria em zp_charge_split_reallocations). Saldo pode
+// ficar negativo se quem perdeu parte já sacou — é correção de
+// divisão, não saque novo. Não move carteira na Z2PAY (o split do
+// provedor é o da criação); o saque segue limitado também pelo
+// saldo sacável do recebedor no provedor. Ver reallocate-core.js.
+// ---------------------------------------------------------------------------
+
+const REALLOCATION_COLUMNS = `id, charge_id, product_id, environment,
+  idempotency_key, request_hash, total_amount_minor::text,
+  fee_amount_minor::text, previous_split, new_split, created_at`;
+
+/**
+ * Resolve quem recebe > 0 dentro do produto, com a prova de KYC
+ * travada (for share) até o fim da transação: sync/webhook que
+ * revogue a aprovação espera, nunca aprova/revoga no meio do ajuste.
+ * participant_id e recipient_id precisam ser do mesmo recebedor.
+ */
+async function resolveReallocationRecipient(client, product, charge, type, side) {
+  if (!side || side.amountMinor <= 0) return null;
+  const label = type === "autonomous" ? "O profissional" : "A empresa";
+  const participant = await client.query(
+    `select p.id as participant_id, p.kyc_status::text as participant_kyc_status
+       from public.zp_product_organization_links l
+       join public.zp_participants p on p.id = l.participant_id
+      where l.product_id = $1 and p.id = $2::uuid
+      limit 1`,
+    [product.id, side.participantId]);
+  if (!participant.rowCount)
+    throw new ChargeError(
+      `${label} não foi encontrada(o) como recebedor deste produto. Nada foi alterado.`,
+      404, "recipient_not_found");
+  // Trava share na linha do vínculo (FOR SHARE não vai no lado
+  // anulável de LEFT JOIN): a prova lida é a que vale no commit.
+  const result = await client.query(
+    `select external_recipient_id, provider_status, kyc_status::text as kyc_status,
+            kyc_verified_at, kyc_verification_source, kyc_environment
+       from public.zp_provider_recipients
+      where participant_id = $1 and provider_code = 'z2pay'
+      limit 1
+      for share`,
+    [side.participantId]);
+  const row = result.rows[0] ?? {
+    external_recipient_id: null, provider_status: null,
+    kyc_status: participant.rows[0].participant_kyc_status,
+    kyc_verified_at: null, kyc_verification_source: null, kyc_environment: null,
+  };
+  if (row.external_recipient_id !== side.recipientId)
+    throw new ChargeError(
+      `O recipient_id informado não é o recebedor ${type === "autonomous" ? "do profissional" : "da empresa"} ` +
+      "deste participant_id. Nada foi alterado.",
+      422, "recipient_mismatch");
+  return {
+    participantId: row.participant_id,
+    externalRecipientId: row.external_recipient_id,
+    kycApproved: isRecipientKycApproved({
+      externalRecipientId: row.external_recipient_id,
+      providerStatus: row.provider_status,
+      kycStatus: row.kyc_status,
+      kycVerifiedAt: row.kyc_verified_at ?? null,
+      kycVerificationSource: row.kyc_verification_source ?? null,
+      kycEnvironment: row.kyc_environment ?? null,
+    }, charge.environment),
+  };
+}
+
+/**
+ * Aplica (ou devolve, no replay) a realocação numa transação só.
+ * Ordem de travas (sem deadlock com os caminhos existentes):
+ * cobrança -> estornos dela -> fatias -> prova de KYC (share) ->
+ * advisory anti-saque de todos os afetados, ordenados. Saque/
+ * reserva novos esperam a advisory e leem o saldo já realocado;
+ * estorno/transição esperam a cobrança; finalize de estorno que
+ * libera o hold espera a linha do estorno e só então mexe nas
+ * fatias novas. Mesma chave + mesmo conteúdo = replay (mesmo se a
+ * cobrança já mudou de status depois); outro conteúdo = 409.
+ */
+export async function reallocateSplit(pool, product, chargeRef, input) {
+  let requestHash = null;
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const found = await findChargeByRef(client, product, chargeRef);
+    if (!found || found.environment !== product.environment)
+      throw new ChargeError("Cobrança não encontrada.", 404, "charge_not_found");
+    const locked = await client.query(
+      `select ${CHARGE_COLUMNS}, split, recipients
+         from public.zp_charges where id = $1 for update`,
+      [found.id]);
+    const charge = locked.rows[0];
+    requestHash = reallocateRequestHash({
+      chargeId: charge.id, company: input.company, autonomous: input.autonomous,
+    });
+    const byKey = await client.query(
+      `select ${REALLOCATION_COLUMNS}
+         from public.zp_charge_split_reallocations
+        where product_id = $1 and environment = $2 and idempotency_key = $3`,
+      [product.id, charge.environment, input.idempotencyKey]);
+    if (byKey.rowCount) {
+      if (byKey.rows[0].request_hash !== requestHash)
+        throw new ChargeError(
+          "Esta chave de idempotência já foi usada com dados diferentes.",
+          409, "idempotency_conflict");
+      await client.query("commit");
+      return { charge, audit: byKey.rows[0], replayed: true };
+    }
+    // Serializa com o finalize do estorno (que trava a linha dele
+    // antes de liberar/reverter as fatias).
+    await client.query(
+      `select id from public.zp_charge_refunds
+        where charge_id = $1 order by id for update`,
+      [charge.id]);
+    const entries = await client.query(
+      `select id, beneficiary_type, amount_minor::text, participant_id,
+              external_recipient_id, status, paid_at
+         from public.zp_charge_split_entries
+        where charge_id = $1
+        order by beneficiary_type
+        for update`,
+      [charge.id]);
+    const recipients = {
+      company: await resolveReallocationRecipient(
+        client, product, charge, "company", input.company),
+      autonomous: await resolveReallocationRecipient(
+        client, product, charge, "autonomous", input.autonomous),
+    };
+    const plan = planSplitReallocation({
+      charge, entries: entries.rows, input, recipients,
+    });
+    // Mesma trava do saque/reserva/hold de estorno, de todos os
+    // afetados e em ordem estável: nenhum saque lê saldo no meio
+    // do ajuste nem saca pela divisão antiga depois dele.
+    for (const participantId of plan.lockParticipantIds)
+      await client.query("select pg_advisory_xact_lock(hashtext($1))",
+        [`withdrawal:${participantId}:${charge.environment}`]);
+
+    for (const type of plan.deletes)
+      await client.query(
+        `delete from public.zp_charge_split_entries
+          where charge_id = $1 and beneficiary_type = $2`,
+        [charge.id, type]);
+    for (const upsert of plan.upserts)
+      await client.query(
+        `insert into public.zp_charge_split_entries
+           (charge_id, beneficiary_type, amount_minor, pix_key, account_id,
+            participant_id, external_recipient_id, status, paid_at)
+         values ($1,$2,$3,null,$4,$5,$4,$6,
+                 case when $6 in ('paid','refund_pending')
+                      then coalesce($7::timestamptz, now()) else null end)
+         on conflict (charge_id, beneficiary_type) do update
+           set amount_minor = excluded.amount_minor,
+               pix_key = null,
+               account_id = excluded.account_id,
+               participant_id = excluded.participant_id,
+               external_recipient_id = excluded.external_recipient_id,
+               status = excluded.status,
+               paid_at = case when excluded.status in ('paid','refund_pending')
+                              then coalesce(zp_charge_split_entries.paid_at,
+                                            excluded.paid_at)
+                              else null end,
+               reversed_at = null,
+               updated_at = now()`,
+        [charge.id, upsert.beneficiaryType, upsert.amount_minor,
+         upsert.recipient_id, upsert.participant_id, plan.entryStatus,
+         charge.paid_at ?? null]);
+    // A linha da cobrança acompanha a divisão nova (taxa intacta);
+    // chave PIX antiga sai para não apontar repasse p/ destino velho.
+    const splitJson = {
+      ...(charge.split ?? {}),
+      company: plan.next.company.amount_minor,
+      autonomous: plan.next.autonomous?.amount_minor ?? 0,
+      zailom_fee: plan.feeMinor,
+      autonomous_share_pct: plan.next.company.amount_minor +
+          (plan.next.autonomous?.amount_minor ?? 0) > 0
+        ? Math.round((plan.next.autonomous?.amount_minor ?? 0) /
+            (plan.next.company.amount_minor +
+             (plan.next.autonomous?.amount_minor ?? 0)) * 10000) / 100
+        : 0,
+    };
+    const recipientsJson = {
+      ...(charge.recipients ?? {}),
+      company_account_id: plan.next.company.recipient_id,
+      company_participant_id: plan.next.company.participant_id,
+      company_recipient_id: plan.next.company.recipient_id,
+      company_pix_key: null,
+      autonomous_account_id: plan.next.autonomous?.recipient_id ?? null,
+      autonomous_participant_id: plan.next.autonomous?.participant_id ?? null,
+      autonomous_recipient_id: plan.next.autonomous?.recipient_id ?? null,
+      autonomous_pix_key: null,
+    };
+    await client.query(
+      `update public.zp_charges
+          set split = $2::jsonb, recipients = $3::jsonb, updated_at = now()
+        where id = $1`,
+      [charge.id, JSON.stringify(splitJson), JSON.stringify(recipientsJson)]);
+    const audit = await client.query(
+      `insert into public.zp_charge_split_reallocations
+         (charge_id, product_id, environment, idempotency_key, request_hash,
+          total_amount_minor, fee_amount_minor,
+          previous_company_amount_minor, previous_autonomous_amount_minor,
+          new_company_amount_minor, new_autonomous_amount_minor,
+          previous_split, new_split)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb)
+       returning ${REALLOCATION_COLUMNS}`,
+      [charge.id, product.id, charge.environment, input.idempotencyKey,
+       requestHash, Number(charge.amount_minor), plan.feeMinor,
+       plan.previous.company.amount_minor,
+       plan.previous.autonomous?.amount_minor ?? 0,
+       plan.next.company.amount_minor,
+       plan.next.autonomous?.amount_minor ?? 0,
+       JSON.stringify(plan.previous), JSON.stringify(plan.next)]);
+    await client.query("commit");
+    return { charge, audit: audit.rows[0], replayed: false };
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    // Corrida com a mesma chave em outra cobrança: replay/conflito,
+    // nunca erro cru de constraint para o Booking.
+    if (error.code === "23505" && requestHash) {
+      const winner = await pool.query(
+        `select ${REALLOCATION_COLUMNS}
+           from public.zp_charge_split_reallocations
+          where product_id = $1 and environment = $2 and idempotency_key = $3`,
+        [product.id, product.environment, input.idempotencyKey]);
+      if (winner.rowCount) {
+        if (winner.rows[0].request_hash !== requestHash)
+          throw new ChargeError(
+            "Esta chave de idempotência já foi usada com dados diferentes.",
+            409, "idempotency_conflict");
+        const charge = await findCharge(pool, product, winner.rows[0].charge_id);
+        return { charge, audit: winner.rows[0], replayed: true };
+      }
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function registerChargeRoutes(app, pool) {
   app.post("/v1/charges", async (request, reply) => {
     const product = await authenticateProductApiKey(pool, request, reply, "payments:write", "contract");
@@ -1448,6 +1694,27 @@ export async function registerChargeRoutes(app, pool) {
     handleGetRefund(request, reply, request.params.id, null));
   app.get("/v1/refunds/:id", (request, reply) =>
     handleGetRefund(request, reply, null, request.params.id));
+
+  // Realocação de split: corrige empresa/profissional e valores de
+  // cobrança pending/paid sem tocar a taxa. Corpo
+  // {idempotency_key, company:{participant_id,recipient_id,amount},
+  // autonomous:{...}|null}, amount em reais, soma com a taxa atual
+  // = total. Replay mesma chave/conteúdo devolve a mesma auditoria
+  // (replayed:true); conteúdo diferente é 409. HTTP 200 sempre que
+  // aplicada ou replay; saldo de quem já sacou pode ficar negativo.
+  app.post("/v1/charges/:id/reallocate-split", async (request, reply) => {
+    const product = await authenticateProductApiKey(pool, request, reply, "payments:write", "contract");
+    if (!product) return;
+    try {
+      const input = validateReallocateInput(
+        request.body ?? {}, request.headers["idempotency-key"]);
+      const done = await reallocateSplit(pool, product, request.params.id, input);
+      return reply.code(200).send(
+        reallocateResponse(done.charge, done.audit, done.replayed));
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
 
   // Sandbox ponta a ponta sem dinheiro real: simula o desfecho que, no
   // provedor real, viria do webhook dele. Só cobrança sandbox + chave test.

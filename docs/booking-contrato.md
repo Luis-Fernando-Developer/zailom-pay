@@ -83,6 +83,35 @@ com mensagem clara para o cliente final.
   fatias de volta a `paid`. Confirmado, o Booking recebe o webhook
   `charge.refunded`. Cobrança não paga → `409 invalid_transition`
   com a situação em português.
+- **Realocação de split** (migração `024_charge_split_reallocations`):
+  `POST /v1/charges/{id}/reallocate-split` (escopo `payments:write`;
+  `{id}` = uuid do Pay, `txn_...`/`pay_...` ou `external_reference`)
+  com `{idempotency_key, company:{participant_id, recipient_id,
+  amount}, autonomous:{participant_id, recipient_id, amount}|null}`,
+  `amount` em **reais**. Ajusta atomicamente só as fatias
+  empresa/profissional de `zp_charge_split_entries`: a taxa Zailom
+  atual não muda e empresa + profissional + taxa precisam somar o
+  total (senão `400 split_mismatch`); lado zerado/`autonomous:null`
+  apaga a fatia. Só cobrança `pending`/`paid` (outra situação →
+  `409 split_reallocation_not_allowed`); quem recebe > 0 precisa de
+  `participant_id`+`recipient_id` do mesmo recebedor do produto
+  (`404 recipient_not_found`/`422 recipient_mismatch`) com KYC
+  aprovado com prova no ambiente da cobrança
+  (`422 recipient_kyc_not_approved`). Fatia em `refund_pending`
+  (estorno em andamento) preserva o hold. Mesma chave + mesmo
+  conteúdo = replay `200` com `reallocation.replayed:true` e a
+  auditoria original, mesmo se a cobrança já mudou de status depois;
+  mesma chave + conteúdo diferente → `409 idempotency_conflict`.
+  Resposta `200`: cobrança + `split`/`previous_split`
+  (`{company, autonomous, zailom_fee}` em reais, com
+  `participant_id`/`recipient_id`) + `reallocation {id,
+  idempotency_key, replayed, created_at}` + `message`. Saldo de quem
+  já sacou e perdeu parte pode ficar **negativo** (compensado por
+  créditos futuros; saque/reserva novos seguem bloqueados sem saldo
+  livre). A realocação é do saldo interno do Pay: não move carteira
+  na Z2PAY (o split do provedor é o da criação da transação) e o
+  saque continua limitado também pelo saldo sacável do recebedor no
+  provedor.
 - `GET /api/v1/admin/charges` — visão do painel (sessão admin): cobrança,
   divisão por beneficiário e status de cada repasse.
 - Recebedores (chave de produto, escopos `recipients:write/read`):
@@ -157,8 +186,9 @@ com mensagem clara para o cliente final.
   chave PIX da titular; resposta traz `documentType:"individual"`.
   Carteira, split, reserva e saque funcionam igual.
 
-A divisão é congelada na criação em `zp_charge_split_entries`
-(uma linha por beneficiário com parte > 0: `pending → paid → reversed`).
+A divisão nasce congelada na criação em `zp_charge_split_entries`
+(uma linha por beneficiário com parte > 0: `pending → paid → reversed`)
+e só muda pela realocação auditada acima (024), sem tocar a taxa.
 Migrações `015`–`020` (a `019_kyc_proof_recipient_lock` rebaixa
 aprovado sem prova, trava dados e cria a auditoria), aplicadas
 automaticamente na inicialização da API — basta o redeploy da stack.
@@ -263,10 +293,12 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
   online recusa (`422 debit_card_not_supported`) — débito só no
   local, na maquininha da empresa.
 
-A divisão é congelada na criação em `zp_charge_split_entries` (uma
+A divisão nasce congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
-refund_pending → reversed`, ou de volta a `paid` se o estorno falhar).
-Migrações `015_booking_charges`, `022_charge_refunds`, `023_refund_retry` e
+refund_pending → reversed`, ou de volta a `paid` se o estorno falhar)
+e só muda pela realocação auditada (024), sem tocar a taxa.
+Migrações `015_booking_charges`, `022_charge_refunds`, `023_refund_retry`,
+`024_charge_split_reallocations` e
 `016_z2pay_recipients_balance_withdrawals` e
 `017_recipient_reserves_salary`, aplicadas no start.
 
