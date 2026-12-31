@@ -252,11 +252,18 @@ export function refundReversal(entries) {
   }));
 }
 
-/** Corpo do webhook para o Booking (contrato docs/booking-contrato.md). */
-export function buildWebhookEvent({ eventId, charge }) {
+/**
+ * Corpo do webhook para o Booking (contrato docs/booking-contrato.md).
+ * Estorno parcial confirmado NÃO muda o status da cobrança (segue
+ * paid com o retido): o tipo explícito é charge.partially_refunded
+ * e o objeto refund (forma pública) diz quanto voltou, quanto foi
+ * retido e quanto ainda pode ser estornado — nunca charge.refunded,
+ * que o Booking leria como devolução integral.
+ */
+export function buildWebhookEvent({ eventId, charge, refund = null, type = null }) {
   return {
     id: eventId,
-    type: WEBHOOK_EVENT_TYPES[charge.status] ?? "charge.updated",
+    type: type ?? WEBHOOK_EVENT_TYPES[charge.status] ?? "charge.updated",
     charge: {
       id: charge.id,
       external_reference: charge.external_reference,
@@ -264,6 +271,7 @@ export function buildWebhookEvent({ eventId, charge }) {
       amount: fromMinor(charge.amount_minor),
       paid_at: charge.paid_at ? new Date(charge.paid_at).toISOString() : null,
     },
+    ...(refund ? { refund } : {}),
   };
 }
 

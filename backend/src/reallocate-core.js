@@ -152,6 +152,21 @@ export function planSplitReallocation({ charge, entries, input, recipients }) {
         409, "split_inconsistent");
     byType.set(entry.beneficiary_type, entry);
   }
+  // Estorno parcial confirmado (ou retenção parcial em andamento)
+  // congela a divisão: realocar trocaria o dono do já revertido/
+  // retido e quebraria a proporção auditada. Hold integral de
+  // estorno em processamento continua realocável (hold preservado).
+  const fullyHeld = entries.length > 0 && entries.every((e) =>
+    Number(e.refund_pending_amount_minor ?? 0) >=
+      Number(e.amount_minor) - Number(e.refunded_amount_minor ?? 0) &&
+    Number(e.refund_pending_amount_minor ?? 0) > 0);
+  const hasPartialRefund = entries.some((e) =>
+    Number(e.refunded_amount_minor ?? 0) > 0 ||
+    (Number(e.refund_pending_amount_minor ?? 0) > 0 && !fullyHeld));
+  if (hasPartialRefund)
+    throw new ChargeError(
+      "Esta cobrança já teve estorno parcial (ou tem um em andamento) e a divisão não pode mais ser realocada. Nada foi alterado.",
+      409, "split_reallocation_not_allowed");
   const currentTotal = entries.reduce((sum, e) => sum + Number(e.amount_minor), 0);
   const statuses = new Set(entries.map((e) => e.status));
   const expected = charge.status === "pending" ? ["pending"] : ["paid", "refund_pending"];

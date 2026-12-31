@@ -64,11 +64,14 @@ function sandboxProvider() {
         splitEntries: null, // divisão do contrato, sem ajuste
       };
     },
-    async refundCharge({ charge }) {
+    async refundCharge({ charge, amountMinor }) {
+      // Sandbox confirma exatamente o valor pedido (integral ou
+      // parcial), sem dinheiro real.
       return {
         status: "refunded", refunded: true, pending: false, simulated: true,
         providerRefundIds: [], providerStatus: "refunded",
-        refundedMinor: Number(charge.amount_minor ?? 0), code: null, providerHttpStatus: null,
+        refundedMinor: Number(amountMinor ?? charge.amount_minor ?? 0),
+        code: null, providerHttpStatus: null,
         message: "Estorno concluído no sandbox (simulado, sem dinheiro real).",
       };
     },
@@ -173,11 +176,19 @@ function z2payProvider(env, deps) {
       };
     },
     /**
-     * POST /transactions/:id/refund {reason} (obrigatório na Z2PAY),
+     * Estorno na Z2PAY (docs.z2pay.com/pt-BR/refunds):
+     * - integral do que resta da transação sem devolução anterior:
+     *   POST /transactions/:id/refund {reason} (estorna todos os
+     *   pagamentos pagos pelo saldo restante);
+     * - parcial (amountMinor menor que o total da cobrança, o que
+     *   inclui retry do restante após devolução parcial):
+     *   POST /payments/:paymentId/refund {amount (centavos), reason}
+     *   — é a rota documentada de estorno parcial; amount nunca
+     *   passa do que resta a estornar naquele pagamento.
      * Idempotency-Key estável da LINHA do estorno: repetir a mesma
      * linha nunca cria segundo estorno. Desfecho classificado
      * (refunds-core), nunca fingido:
-     * - refunded só com soma por rfd_ cobrindo o restante;
+     * - refunded só com soma por rfd_ cobrindo o valor pedido;
      * - failed só com prova terminal (todos os rfd_ failed/refused,
      *   ou transação terminal não-estornável) — e ainda assim o
      *   chamador retenta até 3x antes de declarar failed;
@@ -187,9 +198,11 @@ function z2payProvider(env, deps) {
      *   vão no outcome p/ persistir e agendar sem martelar.
      */
     async refundCharge({ charge, reason, idempotencyKey, amountMinor: expectedMinor }) {
-      // expectedMinor = restante a devolver (retry após devolução
-      // parcial): o provedor só estorna o que falta da transação.
+      // expectedMinor = valor DESTE estorno ainda não devolvido
+      // (parcial da política ou restante após devolução parcial).
       const amountMinor = Number(expectedMinor ?? charge.amount_minor);
+      const chargeTotalMinor = Number(charge.amount_minor);
+      const partial = amountMinor < chargeTotalMinor;
       if (!charge.provider_charge_id)
         return {
           status: "failed", refunded: false, pending: false, simulated: false,
@@ -199,12 +212,48 @@ function z2payProvider(env, deps) {
           code: "refund_provider_charge_missing",
           message: "Esta cobrança não tem transação no provedor para estornar. Nada foi devolvido ao cliente.",
         };
+      let paymentId = typeof charge.provider_payment_id === "string" &&
+        charge.provider_payment_id.startsWith("pay_")
+        ? charge.provider_payment_id : null;
+      if (partial && !paymentId) {
+        // Cobrança antiga sem pay_ gravado: busca o pagamento pago
+        // da transação antes de desistir do parcial.
+        try {
+          const found = await request({
+            method: "GET",
+            path: `/transactions/${encodeURIComponent(charge.provider_charge_id)}`,
+          });
+          const txn = found.data?.data ?? found.data;
+          const payments = Array.isArray(txn?.payments) ? txn.payments : [];
+          const paid = payments.find((pay) =>
+            typeof pay?.id === "string" && pay.id.startsWith("pay_") &&
+            ["paid", "partially_refunded", "waiting_refund"]
+              .includes(String(pay.status ?? "").toLowerCase()))
+            ?? payments.find((pay) =>
+              typeof pay?.id === "string" && pay.id.startsWith("pay_"));
+          paymentId = paid?.id ?? null;
+        } catch { /* sem prova do pagamento: processing abaixo */ }
+        if (!paymentId)
+          return {
+            status: "processing", refunded: false, pending: true,
+            simulated: false, retryable: true,
+            providerRefundIds: [], providerStatus: null, refundedMinor: 0,
+            providerHttpStatus: null,
+            code: "refund_provider_payment_missing",
+            message: "Ainda não foi possível identificar o pagamento desta cobrança no provedor para o estorno parcial. A parte em estorno segue retida e a tentativa será repetida automaticamente sem duplicar.",
+          };
+      }
       let response;
       try {
         response = await request({
           method: "POST",
-          path: `/transactions/${encodeURIComponent(charge.provider_charge_id)}/refund`,
-          body: { reason: reason ?? "Cancelamento do agendamento pago online" },
+          path: partial
+            ? `/payments/${encodeURIComponent(paymentId)}/refund`
+            : `/transactions/${encodeURIComponent(charge.provider_charge_id)}/refund`,
+          body: partial
+            ? { amount: amountMinor,
+                reason: reason ?? "Cancelamento do agendamento pago online" }
+            : { reason: reason ?? "Cancelamento do agendamento pago online" },
           idempotencyKey: idempotencyKey ?? `refund:${charge.id}`,
         });
       } catch (error) {
@@ -295,12 +344,16 @@ function z2payProvider(env, deps) {
           refundedMinor: amountMinor, code: null, providerHttpStatus: http,
           message: "Estorno concluído: o valor já havia sido devolvido ao cliente pelo provedor." } };
       if (txnStatus === "partially_refunded")
+        // Parcial confirmado na transação, mas sem rfd_/valor nesta
+        // leitura não dá para fechar a linha: processing sem
+        // re-POST (repetir poderia devolver em dobro); quem fecha é
+        // o webhook refund.refunded ou a consulta do rfd_.
         return { txnStatus, outcome: {
           status: "processing", refunded: false, pending: true, simulated: false,
           retryable: true, partial: true,
           providerRefundIds: [], providerStatus: txnStatus, refundedMinor: 0,
           code: "refund_partial_processing", providerHttpStatus: http,
-          message: "Parte do valor já foi devolvida e o restante do estorno segue em andamento. O saldo continua retido." } };
+          message: "Parte do valor já foi devolvida pelo provedor e a confirmação do estorno segue em andamento. A parte em estorno continua retida." } };
       if (["cancelled", "canceled", "failed", "expired", "charged_back", "chargeback"]
           .includes(txnStatus))
         return { txnStatus, outcome: {

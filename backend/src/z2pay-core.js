@@ -318,9 +318,11 @@ export function mapTransactionResponse(data) {
 export function mapZ2PayWebhookEvent(event) {
   const type = typeof event?.type === "string" ? event.type : "";
   const data = event?.data && typeof event.data === "object" ? event.data : {};
-  // Ciclo próprio do reembolso: refund.* finaliza/retem o registro
-  // de estorno sem fingir — failed/refused libera o saldo retido,
-  // refunded só estorna a cobrança se cobrir o valor integral.
+  // Ciclo próprio do reembolso: refund.* finaliza/retém o registro
+  // de estorno sem fingir — failed/refused libera a parte retida
+  // após os retries, refunded confirma a parte do rfd_ (parcial
+  // mantém a cobrança paga com o retido; só o acumulado cobrindo
+  // o total estorna a cobrança).
   const refundStatus = {
     "refund.created": "processing",
     "refund.approved": "processing",

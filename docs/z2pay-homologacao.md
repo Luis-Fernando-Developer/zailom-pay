@@ -24,7 +24,8 @@ recebedor). Valores sempre em centavos inteiros.
 | Atualizar chave PIX | `PATCH /recipients/:id` |
 | Criar cobrança com split | `POST /transactions` (`payments[].split` inline, `fixed` em centavos, um `liable`, `processingFee`, owner sempre) |
 | Consultar transação (polling) | `GET /transactions/:id` |
-| Estornar | `POST /transactions/:id/refund` `{reason}` obrigatório + `Idempotency-Key`; resposta `{refunds, processResults}` (o `processResults` traz o estado atualizado) |
+| Estornar integral | `POST /transactions/:id/refund` `{reason}` obrigatório + `Idempotency-Key`; resposta `{refunds, processResults}` (o `processResults` traz o estado atualizado) |
+| Estornar parcial | `POST /payments/:paymentId/refund` `{amount (centavos), reason}` + `Idempotency-Key` (rota documentada de estorno parcial; amount nunca passa do restante do pagamento); resposta singular `{refund, processResult}` |
 | Consultar reembolso | `GET /refunds/:id` (reconcilia estorno em processamento) |
 | Saldo da carteira | `GET /wallets/owner/:ownerId/balance` (`withdrawableBalance`) |
 | Solicitar saque | `POST /withdrawals` `{recipientId, amount, currency:"BRL"}` |
@@ -72,12 +73,21 @@ Limites conhecidos (documentados, sem inventar endpoint):
   `refund.auto_approve` (padrão) resolvem na própria requisição
   (`refunded`/`failed`); boleto nasce `pending` e pode aguardar dados
   bancários do comprador (`awaiting_bank_details`) — o Pay mantém o
-  estorno `processing` com a divisão retida (`refund_pending`, não
-  sacável) até `refund.refunded`/`transaction.refunded` ou a consulta
+  estorno `processing` com só a parte em estorno retida (não
+  sacável; o retido da política continua no saldo) até
+  `refund.refunded`/`transaction.refunded` ou a consulta
   `GET /refunds/:id` provar o desfecho; `refund.failed/refused`
-  grava `failed` e libera o retido. Transação sem pagamento estornável
-  responde `409` (reconciliado pelo status da transação). Devolução
-  parcial não fecha o estorno integral: nova tentativa pede só o
+  retenta o restante e, no failed definitivo, aplica o já devolvido
+  e libera a retenção do resto. Transação sem pagamento estornável
+  responde `409` (reconciliado pelo status da transação). **Parcial**
+  (retenção % do Booking) vai por `POST /payments/:paymentId/refund`
+  com `amount` em centavos; a reversão interna do split é
+  proporcional a empresa/autônomo/taxa (maior resto, soma exata) e
+  a cobrança segue `paid` com o retido — como a Z2PAY debita cada
+  carteira do split num parcial ainda precisa de prova no sandbox
+  (item 12 do roteiro); o saque segue limitado também pelo
+  `withdrawableBalance` do provedor. Devolução parcial dentro de um
+  estorno maior não fecha a linha: nova tentativa pede só o
   restante. Confirmado, a divisão reverte mesmo se o recebedor já
   sacou (saldo negativo compensado por créditos futuros).
 - **Liquidação**: saldo interno (divisões pagas − saques − reservas)
@@ -187,7 +197,15 @@ Escopos da chave de produto do Booking: `payments:write`,
 12. Estornar a cobrança (`POST /v1/charges/:id/refund`). Esperado:
     divisão `reversed`, saldo cai (pode negativar se já sacou),
     webhook `charge.refunded` ao Booking. Estorno pendente (boleto)
-    responde `refund_pending: true` e fecha pelo webhook.
+    responde `refund_pending: true` e fecha pelo webhook. Repetir
+    com **parcial** (`amount` = metade, `Idempotency-Key` nova) numa
+    cobrança paga com split empresa/autônomo/taxa: esperado
+    `refund.is_partial`, cobrança segue `paid`, saldos revertem só a
+    metade proporcional de cada fatia (retido sacável), webhook
+    `charge.partially_refunded`; conferir na Z2PAY quanto cada
+    carteira foi debitada pelo parcial e registrar aqui se divergir
+    do proporcional interno. Segundo parcial do restante fecha
+    `refunded`.
 13. Só com tudo acima verde no sandbox, repetir a configuração em
     produção (variáveis de produção) — primeiro valor real pequeno,
     com recebedores reais aprovados e contrato assinado.

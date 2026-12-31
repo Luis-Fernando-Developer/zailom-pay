@@ -5,9 +5,12 @@
 // - transaction.*/payment.*/chargeback.lost -> transição de
 //   zp_charges + fatias da divisão + webhook p/ Booking;
 // - refund.* -> registro de estorno (zp_charge_refunds): processing
-//   retém a divisão, refunded integral reverte, failed/refused é
-//   prova terminal daquele rfd_ mas o Pay retenta o restante até 3x
-//   (hold mantido) antes de declarar failed e liberar o retido;
+//   retém só a parte em estorno, refunded confirma a reversão
+//   proporcional (parcial mantém a cobrança paid com o retido e
+//   avisa o Booking com charge.partially_refunded; integral fecha
+//   refunded), failed/refused é prova terminal daquele rfd_ mas o
+//   Pay retenta o restante até 3x (retenção mantida) antes de
+//   declarar failed e liberar a parte retida;
 // - recipient.* -> KYC/contrato do recebedor (approved = active);
 // - withdrawal.* -> status do saque auditável.
 // Evento duplicado é reprocessado de forma idempotente (recupera
@@ -79,8 +82,9 @@ export async function processZ2PayEvent(pool, event, log) {
         action.amountMinor !== Number(charge.amount_minor))
       return { processed: false, reason: "valor divergente do evento" };
     // payment.refunded parcial não reverte a divisão inteira: quem
-    // fecha o estorno integral é refund.refunded/transaction.refunded
-    // cobrindo o total (ou a resposta síncrona do pedido).
+    // confirma a parte devolvida é refund.refunded do rfd_ (com o
+    // valor), e quem fecha o integral é ele cobrindo o total ou
+    // transaction.refunded (ou a resposta síncrona do pedido).
     if (action.toStatus === "refunded" && action.amountMinor != null &&
         action.amountMinor > 0 &&
         action.amountMinor < Number(charge.amount_minor) &&

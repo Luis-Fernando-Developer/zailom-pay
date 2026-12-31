@@ -34,8 +34,9 @@ com mensagem clara para o cliente final.
 - `GET /v1/charges/{id}` — mesma forma (polling do checkout).
   Status: `pending`, `paid`, `refunded`, `charged_back`, `cancelled`,
   `expired`, `failed`.
-- **Estorno integral do cancelamento pago online** (Pix/cartão/boleto,
-  migração `022_charge_refunds`):
+- **Estorno integral ou parcial do cancelamento pago online**
+  (Pix/cartão/boleto, migrações `022_charge_refunds`,
+  `023_refund_retry`, `025_partial_refunds`):
   `POST /v1/charges/{id}/refund` (escopo `payments:write`), onde
   `{id}` é o uuid da cobrança no Pay, o `txn_...`/`pay_...` da Z2PAY
   ou a `external_reference`; ou `POST /v1/refunds` com
@@ -50,12 +51,31 @@ com mensagem clara para o cliente final.
   persistida; havendo estorno vivo (`processing`) ou cobrança já
   `refunded`, a chave nova devolve o existente sem duplicar (já
   estornada = HTTP 200 `refunded`, sem `already_refunded`).
-  `amount` em **reais**; se enviado, precisa
-  ser o total pago (parcial → `422 refund_amount_not_supported`).
-  Resposta = cobrança + `refund {id, charge_id, status, amount,
+  `amount` em **reais**: omitido estorna o **restante** ainda não
+  devolvido; menor que o restante é **estorno parcial** (retenção
+  % da política de cancelamento da empresa — ex.: `amount: 50` numa
+  cobrança de R$ 100 devolve R$ 50 e retém R$ 50); maior que o
+  restante → `422 refund_amount_exceeds_remaining` com o restante
+  na mensagem, nada devolvido. Parcial que não fecha o restante
+  **exige** `Idempotency-Key` estável (sem chave →
+  `400 idempotency_key_required`, para repetir sem devolver em
+  dobro). Parciais sucessivos são aceitos até o total, um
+  `processing` por vez: outro valor durante um estorno em
+  andamento → `409 refund_in_progress` (nunca aceite silencioso
+  de valor diferente). A reversão do split é **proporcional a
+  todas as fatias** (empresa, autônomo e taxa Zailom), pelo maior
+  resto em centavos, soma exata: R$ 100 dividido 20/70/10 com
+  estorno de R$ 50 reverte 10/35/5 e retém 10/35/5 nos saldos.
+  (Regra neutra enquanto o Booking não decide se a retenção —
+  compensação do horário — vai só para a empresa; se decidir,
+  muda só a alocação interna, não este contrato.) Resposta =
+  cobrança + `refund {id, charge_id, status, amount, is_partial,
+  completes_refund, charge_amount, refunded_amount,
+  total_refunded_amount (acumulado), remaining_amount,
+  split_reversal [{beneficiary_type, amount, retained_amount}],
   provider_refund_ids, failure_code, message (português), attempts,
   requested_at, completed_at}` + `refund_status`/`refund_pending`/
-  `message`. Status real: `refunded` (HTTP 200, só com prova do
+  `total_refunded_amount`/`remaining_amount`/`message`. Status real: `refunded` (HTTP 200, só com prova do
   provedor), `processing` (HTTP 202) ou `failed` (HTTP 422, com
   `error {code, message}` e o `refund` no corpo — nada foi devolvido;
   tentar de novo pede chave nova). **Retry automático do Pay
@@ -75,14 +95,25 @@ com mensagem clara para o cliente final.
   `GET /v1/charges/{id}/refund` ou `GET /v1/refunds/{refund_id|rfd_...}`
   (escopo `payments:read`, HTTP 200, reconcilia com o provedor) e
   `GET /v1/charges/{id}` também traz `refund`/`refund_status`.
-  Saldo: desde o pedido as fatias ficam `refund_pending` (retidas,
-  não sacáveis; saldo devolve `refund_pending_split`); confirmado o
-  estorno, revertem todas (`reversed`) — quem já sacou fica com saldo
-  negativo, compensado por créditos futuros e com saque/reserva
-  novos bloqueados; falha definitiva sem devolução parcial libera as
-  fatias de volta a `paid`. Confirmado, o Booking recebe o webhook
-  `charge.refunded`. Cobrança não paga → `409 invalid_transition`
-  com a situação em português.
+  Saldo: desde o pedido **só a parte em estorno** fica retida
+  (não sacável; saldo devolve `refund_pending_split` e
+  `refunded_split` do já revertido) — o retido da política continua
+  no saldo sacável de cada fatia. Confirmado, a parte proporcional
+  reverte (quem já sacou fica com saldo negativo, compensado por
+  créditos futuros e com saque/reserva novos bloqueados); falha
+  definitiva aplica ao split qualquer parte já devolvida pelo
+  provedor e libera a retenção do restante. Integral confirmado
+  fecha a cobrança (`refunded`, fatias `reversed`) com webhook
+  `charge.refunded`; **parcial confirmado mantém a cobrança
+  `paid`** com o retido e dispara webhook
+  `charge.partially_refunded` (envelope `charge.*` +
+  `refund` completo) — o Booking **não** deve marcar a cobrança
+  como estornada nesse evento, só registrar o parcial
+  (`refund.total_refunded_amount`/`remaining_amount`). Cobrança
+  não paga → `409 invalid_transition` com a situação em português.
+  Depois de um parcial confirmado (ou com retenção parcial em
+  andamento) a realocação de split é recusada
+  (`409 split_reallocation_not_allowed`).
 - **Realocação de split** (migração `024_charge_split_reallocations`):
   `POST /v1/charges/{id}/reallocate-split` (escopo `payments:write`;
   `{id}` = uuid do Pay, `txn_...`/`pay_...` ou `external_reference`)
@@ -258,7 +289,11 @@ Destino: env `BOOKING_WEBHOOK_URL`
 `ZAILOM_PAY_WEBHOOK_SECRET` — **o mesmo valor** do secret homônimo no
 Booking. Corpo: `{id (único, evt_...), type, charge {id,
 external_reference, status, amount, paid_at}}`, tipos `charge.paid`,
-`charge.refunded`, `charge.cancelled`, `charge.failed`.
+`charge.refunded`, `charge.cancelled`, `charge.failed` e
+`charge.partially_refunded` (estorno parcial confirmado: cobrança
+segue `paid`, corpo traz também `refund` com `amount`,
+`total_refunded_amount`, `remaining_amount` e `split_reversal` —
+tratar como devolução parcial, nunca como estorno integral).
 A entrega é gravada em outbox (`zp_webhook_deliveries`) na mesma
 transação da mudança de status; `200` = recebido, outro código/erro de
 rede = retry com backoff (worker a cada 30s, até 12 tentativas).
@@ -295,10 +330,13 @@ Env `ZAILOM_PAY_CHARGE_PROVIDER`:
 
 A divisão nasce congelada na criação em `zp_charge_split_entries` (uma
 linha por beneficiário, ligada ao participante; `pending → paid →
-refund_pending → reversed`, ou de volta a `paid` se o estorno falhar)
-e só muda pela realocação auditada (024), sem tocar a taxa.
+refund_pending → reversed`, ou de volta a `paid` se o estorno falhar;
+no parcial a fatia segue `paid` com `refunded_amount_minor`/
+`refund_pending_amount_minor` parciais — saldo sacável é
+`amount - revertido - retido em estorno`) e só muda pela realocação
+auditada (024), sem tocar a taxa e nunca depois de parcial confirmado.
 Migrações `015_booking_charges`, `022_charge_refunds`, `023_refund_retry`,
-`024_charge_split_reallocations` e
+`024_charge_split_reallocations`, `025_partial_refunds` e
 `016_z2pay_recipients_balance_withdrawals` e
 `017_recipient_reserves_salary`, aplicadas no start.
 
@@ -346,6 +384,13 @@ No Booking (secrets das Edge Functions):
    webhook `charge.refunded`, Booking marca estornado. Repetir com a
    mesma chave devolve o mesmo estorno; em `processing`, consultar
    `GET /v1/charges/{id}/refund` até fechar; em `failed`, nova chave.
+8. Estorno parcial (retenção): mesma rota com `amount` menor que o
+   total (reais) + `Idempotency-Key` estável → `refund.is_partial`,
+   cobrança segue `paid`, saldos revertem só a parte proporcional
+   (retido continua sacável), webhook `charge.partially_refunded`
+   com `total_refunded_amount`/`remaining_amount`. Repetir a mesma
+   chave/valor devolve a mesma linha; um segundo parcial até o
+   restante fecha a cobrança em `refunded`.
 
 Testes puros: `cd backend && npm test` (divisão, idempotência, HMAC,
 bloqueio sem chave PIX, reversão do estorno, travas do sandbox).

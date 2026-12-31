@@ -129,7 +129,12 @@ test("provider: reconciliação da transação antes de re-POST", async () => {
 
 // --- Pool falso p/ finalizeRefund -------------------------------------------
 function fakePool(refund, chargeRow) {
-  const state = { refund: { ...refund }, splitReleased: false, queries: [] };
+  const state = { refund: { ...refund }, splitReleased: false, queries: [],
+    split: [{ id: "s1", beneficiary_type: "company", amount_minor: "10000",
+      participant_id: "part-1", external_recipient_id: "rec_1",
+      status: "refund_pending", refunded_amount_minor: "0",
+      refund_pending_amount_minor: "10000" }],
+    webhooks: [] };
   const query = async (sql, params = []) => {
     state.queries.push(sql);
     const q = sql.replace(/\s+/g, " ");
@@ -167,12 +172,27 @@ function fakePool(refund, chargeRow) {
       }
       return { rows: [{ ...r }], rowCount: 1 };
     }
-    if (q.includes("update public.zp_charge_split_entries") &&
-        q.includes("status = 'paid'")) {
-      state.splitReleased = true;
+    if (q.includes("from public.zp_charge_split_entries"))
+      return { rows: state.split.map((e) => ({ ...e })),
+        rowCount: state.split.length };
+    if (q.includes("update public.zp_charge_split_entries")) {
+      // applySplitReversal: params [entryId, chargeId, reversal]
+      const entry = state.split.find((e) => e.id === params[0]);
+      if (entry && q.includes("refunded_amount_minor = refunded_amount_minor")) {
+        entry.refunded_amount_minor = String(
+          Number(entry.refunded_amount_minor) + params[2]);
+        entry.refund_pending_amount_minor = "0";
+        entry.status = Number(entry.refunded_amount_minor) >=
+          Number(entry.amount_minor) ? "reversed" : "paid";
+        state.splitReleased = true;
+      }
       return { rows: [], rowCount: 1 };
     }
-    if (q.includes("from public.zp_charges where id=$1"))
+    if (q.includes("insert into public.zp_webhook_deliveries")) {
+      state.webhooks.push({ type: params[2], payload: JSON.parse(params[3]) });
+      return { rows: [{ id: "w1", event_id: params[1] }], rowCount: 1 };
+    }
+    if (q.includes("from public.zp_charges where id"))
       return { rows: [{ ...chargeRow }], rowCount: 1 };
     throw new Error(`query não simulada: ${q.slice(0, 120)}`);
   };
@@ -187,6 +207,8 @@ const baseRefund = {
   provider_refund_ids: [], provider_refund_details: [],
   provider_status: null, refunded_amount_minor: "0",
   failure_code: null, failure_message: null, attempts: 1, retry_count: 0,
+  is_partial: false, charge_amount_minor: "10000",
+  refunded_before_minor: "0", total_refunded_minor: "0", split_reversal: [],
   next_attempt_at: new Date(), retry_deadline_at: new Date(Date.now() + 3600_000),
   manual_queue_at: null, created_at: new Date(), completed_at: null,
 };
@@ -232,7 +254,7 @@ test("finalize: failed terminal retenta até 3x, depois failed libera hold zero"
   assert.equal(again.refund.status, "failed");
 });
 
-test("finalize: parcial terminal nunca libera hold", async () => {
+test("finalize: parcial terminal aplica o devolvido e libera o resto", async () => {
   const pool = fakePool({ ...baseRefund, retry_count: 3,
     provider_refund_ids: ["rfd_1"],
     provider_refund_details: [{ id: "rfd_1", status: "refunded", amount_minor: 4000 }],
@@ -245,7 +267,14 @@ test("finalize: parcial terminal nunca libera hold", async () => {
     message: "Parcial.",
   });
   assert.equal(refund.status, "failed");
-  assert.equal(pool.state.splitReleased, false);
+  // R$ 40 já devolvidos revertem a fatia; os R$ 60 não devolvidos
+  // voltam ao saldo (retenção liberada, sem fingir devolução).
+  assert.equal(pool.state.splitReleased, true);
+  assert.equal(pool.state.split[0].refunded_amount_minor, "4000");
+  assert.equal(pool.state.split[0].refund_pending_amount_minor, "0");
+  assert.equal(pool.state.split[0].status, "paid");
+  assert.ok(pool.state.webhooks.some(
+    (w) => w.type === "charge.partially_refunded"));
 });
 
 test("finalize: janela de 24h esgotada vai p/ fila manual sem liberar", async () => {

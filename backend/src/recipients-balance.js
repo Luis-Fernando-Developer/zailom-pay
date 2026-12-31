@@ -1,8 +1,11 @@
 // Zailom Pay — saldo e saque por recebedor (contrato com o Booking).
 //
-// Saldo interno = divisões pagas do participante (zp_charge_split_entries
-// status paid) menos saques vivos; estorno reverte a divisão e pode
-// deixar o saldo negativo. No provider z2pay, o teto do saque também
+// Saldo interno = divisões pagas do participante menos saques
+// vivos, líquido de estorno: fatia paga vale amount - revertido
+// confirmado - parte retida por estorno em processamento (o retido
+// da política de cancelamento continua no saldo; só a parte em
+// estorno sai do sacável). Estorno confirmado pode deixar o saldo
+// negativo se quem recebeu já sacou. No provider z2pay, o teto do saque também
 // respeita o withdrawableBalance da carteira na Z2PAY
 // (GET /wallets/owner/:ownerId/balance — liquidação pode segurar parte).
 //
@@ -146,9 +149,15 @@ export async function syncRecipientFromProvider(pool, participantId, externalRec
 
 async function internalBalance(client, participantId, environment) {
   const splits = await client.query(
-    `select coalesce(sum(amount_minor) filter (where status = 'paid'), 0)::text as paid,
-            coalesce(sum(amount_minor) filter (where status = 'pending'), 0)::text as pending,
-            coalesce(sum(amount_minor) filter (where status = 'refund_pending'), 0)::text as refund_pending
+    `select coalesce(sum(amount_minor - refunded_amount_minor
+                          - refund_pending_amount_minor)
+                      filter (where status = 'paid'), 0)::text as paid,
+            coalesce(sum(amount_minor - refunded_amount_minor)
+                      filter (where status = 'pending'), 0)::text as pending,
+            coalesce(sum(refund_pending_amount_minor)
+                      filter (where status in ('paid', 'refund_pending')),
+                     0)::text as refund_pending,
+            coalesce(sum(refunded_amount_minor), 0)::text as refunded
        from public.zp_charge_split_entries e
        join public.zp_charges c on c.id = e.charge_id
       where e.participant_id = $1 and c.environment = $2`,
@@ -163,7 +172,8 @@ async function internalBalance(client, participantId, environment) {
        from public.zp_recipient_reserves
       where participant_id = $1 and environment = $2`,
     [participantId, environment]);
-  return computeRecipientBalance({
+  return {
+    ...computeRecipientBalance({
     paidSplitMinor: Number(splits.rows[0].paid),
     pendingSplitMinor: Number(splits.rows[0].pending),
     refundPendingSplitMinor: Number(splits.rows[0].refund_pending),
@@ -173,7 +183,9 @@ async function internalBalance(client, participantId, environment) {
     reserves: reserves.rows.map((r) => ({
       amountMinor: Number(r.amount_minor), status: r.status,
     })),
-  });
+    }),
+    refundedSplitMinor: Number(splits.rows[0].refunded),
+  };
 }
 
 const publicWithdrawal = (row) => ({
@@ -266,9 +278,12 @@ export async function registerRecipientBalanceRoutes(app, pool) {
         gross_available: fromMinor(balance.grossAvailableMinor),
         paid_split: fromMinor(balance.paidSplitMinor),
         pending_split: fromMinor(balance.pendingSplitMinor),
-        // Retido por estorno em processamento: não sacável até o
-        // provedor confirmar (reverte) ou recusar (volta ao saldo).
+        // Parte retida por estorno em processamento: não sacável
+        // até o provedor confirmar (reverte) ou recusar (volta ao
+        // saldo). O retido da política já está em paid_split.
         refund_pending_split: fromMinor(balance.refundPendingSplitMinor),
+        // Já revertido por estorno confirmado (integral ou parcial).
+        refunded_split: fromMinor(balance.refundedSplitMinor ?? 0),
         withdrawn: fromMinor(balance.withdrawnMinor),
         provider_balance: null,
         provider_balance_error: null,
